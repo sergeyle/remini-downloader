@@ -14,3 +14,4 @@ probe-out/
 *.sqlite-*
 probe-out.log
 config.yaml
+.env

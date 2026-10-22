@@ -42,6 +42,9 @@ class Config(BaseModel):
     max_downloads_per_run: int | None = None
     include_datafiles: bool = True
 
+    # Optional healthchecks.io-style URL: `<ping_url>/<exit code>` is requested after every sync.
+    ping_url: str | None = None
+
     layout: str = "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"
 
     @field_validator("out_dir", "state_dir")
@@ -73,7 +76,11 @@ def load_config(path: Path | None = None) -> Config:
         data = yaml.safe_load(path.read_text()) or {}
     elif DEFAULT_CONFIG_PATH.exists():
         data = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text()) or {}
-    for env, key in (("REMINI_OUT_DIR", "out_dir"), ("REMINI_STATE_DIR", "state_dir")):
+    for env, key in (
+        ("REMINI_OUT_DIR", "out_dir"),
+        ("REMINI_STATE_DIR", "state_dir"),
+        ("REMINI_PING_URL", "ping_url"),
+    ):
         if os.environ.get(env):
             data[key] = os.environ[env]
     return Config.model_validate(data)

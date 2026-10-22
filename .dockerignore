@@ -1,0 +1,12 @@
+.venv
+.git
+state
+out
+probe-out
+probe-out.log
+tests
+scripts
+*.md
+config.yaml
+.env
+**/__pycache__

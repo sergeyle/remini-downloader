@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import httpx
 import typer
 
 from remini_dl.annotate import Annotator
@@ -165,8 +166,20 @@ def sync(
                 code = max(code, _download(cfg, limit))
     except AlreadyRunning as e:
         typer.echo(f"Skipping: {e}")
-        code = 0
+        raise typer.Exit(0) from e
+    if not dry_run:
+        _ping(cfg, code)
     raise typer.Exit(code)
+
+
+def _ping(cfg: Config, code: int) -> None:
+    """Report the exit code to a healthchecks.io-style monitor (never fails the run)."""
+    if not cfg.ping_url:
+        return
+    try:
+        httpx.get(f"{cfg.ping_url.rstrip('/')}/{code}", timeout=10)
+    except httpx.HTTPError as e:
+        logging.getLogger("remini_dl").warning("ping failed: %s", e)
 
 
 def _sync(cfg: Config, since: dt.date, *, dry_run: bool, full: bool, feed_filter: list[str]) -> int:
