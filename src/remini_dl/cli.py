@@ -331,5 +331,90 @@ def rewrite_metadata(
     raise typer.Exit(EXIT_PARTIAL if errors else 0)
 
 
+faces_app = typer.Typer(no_args_is_help=True, help="Face detection and clustering (extra: faces)")
+app.add_typer(faces_app, name="faces")
+
+
+@faces_app.command("scan")
+def faces_scan(limit: int | None = typer.Option(None, help="Scan at most N new images")) -> None:
+    """Detect and embed faces in downloaded images that haven't been scanned."""
+    from remini_dl import faces
+
+    started = dt.datetime.now()
+
+    def progress(i: int, total: int) -> None:
+        if i % 100 == 0 or i == total:
+            elapsed = int((dt.datetime.now() - started).total_seconds())
+            typer.echo(f"  {i}/{total}  {elapsed // 60}m{elapsed % 60:02d}s")
+
+    stats = faces.scan(state.config, limit=limit, progress=progress)
+    typer.echo(
+        f"Scanned {stats.get('images', 0)} images: {stats.get('faces', 0)} faces, "
+        f"{stats.get('errors', 0)} unreadable, {stats.get('missing', 0)} missing on disk."
+    )
+
+
+@faces_app.command("cluster")
+def faces_cluster(
+    min_cluster_size: int = typer.Option(5),
+    min_samples: int = typer.Option(3),
+    min_score: float = typer.Option(0.6, help="Detector confidence threshold"),
+    min_face: int = typer.Option(40, help="Ignore faces smaller than this (px)"),
+) -> None:
+    """Cluster scanned faces (HDBSCAN) and write an HTML contact sheet to state/faces/."""
+    from remini_dl import faces
+
+    params = faces.ClusterParams(min_score, min_face, min_cluster_size, min_samples)
+    run, summary = faces.cluster(state.config, params)
+    path = faces.report(state.config, run, faces.faces_dir(state.config) / f"clusters-{run}.html")
+    typer.echo(f"Run {run}: {summary}")
+    typer.echo(f"Report: {path}")
+
+
+@faces_app.command("label")
+def faces_label(
+    name: str = typer.Option(..., "--name", help="Child's name, or '-' for not one of mine"),
+    cluster: int | None = typer.Option(None, help="Label every face in this cluster"),
+    run: str | None = typer.Option(None, help="Clustering run (default: latest)"),
+    face: list[int] = typer.Option([], "--face", help="Face id; repeatable"),
+) -> None:
+    """Attach a name to faces: a whole cluster, or individual faces (manual labels win)."""
+    from remini_dl import faces
+
+    if cluster is None and not face:
+        typer.echo("Give --cluster or --face", err=True)
+        raise typer.Exit(EXIT_FATAL)
+    n = faces.label(state.config, name, faces=face, run=run, cluster=cluster)
+    typer.echo(f"Labeled {n} faces as {name!r}")
+
+
+@faces_app.command("match")
+def faces_match(
+    threshold: float | None = typer.Option(None, help="Default: config face_threshold"),
+    calibrate: bool = typer.Option(False, help="Use the threshold suggested by the labels"),
+    margin: float = typer.Option(0.05),
+    k: int = typer.Option(5, help="Neighbours averaged per child"),
+) -> None:
+    """Score every face against the labeled children and write a review sheet."""
+    import json
+
+    from remini_dl import faces
+
+    if calibrate:
+        threshold = None
+    elif threshold is None:
+        threshold = state.config.face_threshold
+    params = faces.MatchParams(k=k, threshold=threshold, margin=margin)
+    run, summary = faces.match(state.config, params)
+    path = faces.match_report(
+        state.config,
+        run,
+        faces.faces_dir(state.config) / f"matches-{run}.html",
+        summary["threshold"],
+    )
+    typer.echo(json.dumps(summary, indent=1))
+    typer.echo(f"Report: {path}")
+
+
 if __name__ == "__main__":
     app()

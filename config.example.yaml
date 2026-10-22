@@ -21,6 +21,7 @@ download_delay: 1.5             # seconds between downloads (+ jitter)
 download_concurrency: 1
 max_downloads_per_run: null     # cap per run; null = no cap
 include_datafiles: true         # PDFs / .docx attachments
+face_threshold: 0.41            # faces extra: min similarity to count as one of my children
 ping_url: null                  # e.g. https://hc-ping.com/<uuid>; gets /<exit code> after each sync
 
 layout: "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"
