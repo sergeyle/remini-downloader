@@ -24,6 +24,24 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr("remini_dl.download.time.sleep", lambda s: None)
 
 
+@pytest.fixture(autouse=True)
+def fake_exiftool(monkeypatch):
+    """Tagging is tested in test_metadata; here just record what would be tagged."""
+    tagged = {}
+
+    def write(path, info, keep_container_dates=False):
+        tagged[info.media_id] = (path.name, info)
+
+    monkeypatch.setattr("remini_dl.metadata.write", write)
+    monkeypatch.setattr("remini_dl.metadata.read_identifier", lambda p: IDENTIFIERS.get(p.name))
+    monkeypatch.setattr("remini_dl.metadata.read_container_time", lambda p: None)
+    IDENTIFIERS.clear()
+    return tagged
+
+
+IDENTIFIERS: dict[str, str] = {}  # file name -> XMP identifier, for leftover detection
+
+
 @pytest.fixture
 def cfg(tmp_path):
     (tmp_path / "out").mkdir()
@@ -130,7 +148,7 @@ def test_run_downloads_records_success_and_failures(store, cfg):
     respx.get(f"{CDN}/gone.jpg").respond(404)
     respx.get(f"{CDN}/flaky.jpg").respond(503)
 
-    stats = run_downloads(store, cfg, {"frame-5000": FRAME.name})
+    stats = run_downloads(store, cfg)
     assert (stats.downloaded, stats.failed) == (1, 2)
 
     rows = {r["media_id"]: r for r in store.db.execute("SELECT * FROM media")}
@@ -145,43 +163,77 @@ def test_run_downloads_records_success_and_failures(store, cfg):
 
     # next run only retries the flaky one
     respx.get(f"{CDN}/flaky.jpg").respond(200, content=b"three")
-    stats = run_downloads(store, cfg, {"frame-5000": FRAME.name})
+    stats = run_downloads(store, cfg)
     assert (stats.downloaded, stats.failed) == (1, 0)
 
 
 def test_run_downloads_never_refetches_deleted_files(store, cfg):
     add_posts(store, post(1, "2026-10-01 10:00:00", media=["a"]), media=[digital_content("a")])
     route = respx.get(f"{CDN}/a.jpg").respond(200, content=b"a")
-    run_downloads(store, cfg, {})
+    run_downloads(store, cfg)
     local = store.db.execute("SELECT local_path FROM media").fetchone()[0]
     (cfg.out_dir / local).unlink()  # user cleans up
-    assert run_downloads(store, cfg, {}).downloaded == 0
+    assert run_downloads(store, cfg).downloaded == 0
     assert route.call_count == 1
 
 
-def test_existing_file_reused_if_identical_else_kept_aside(store, cfg):
+def test_leftovers_replaced_only_if_ours(store, cfg):
     add_posts(
         store,
-        post(1, "2026-10-01 10:00:00", media=["same", "diff"], group=None),
-        media=[digital_content("same"), digital_content("diff")],
+        post(1, "2026-10-01 10:00:00", media=["ours", "theirs", "doc"], group=None),
+        media=[
+            digital_content("ours"),
+            digital_content("theirs"),
+            digital_content("doc", "datafile", "pdf"),
+        ],
     )
-    folder = cfg.out_dir / "frame-5000/2026/2026-10-01_1"
+    folder = cfg.out_dir / "sunflower-2026-2027/2026/2026-10-01_1"
     folder.mkdir(parents=True)
-    (folder / "2026-10-01_1_00_same.jpg").write_bytes(b"S")  # leftover from a crashed run
-    (folder / "2026-10-01_1_01_diff.jpg").write_bytes(b"something else")
-    respx.get(f"{CDN}/same.jpg").respond(200, content=b"S")
-    respx.get(f"{CDN}/diff.jpg").respond(200, content=b"D")
+    (folder / "2026-10-01_1_00_ours.jpg").write_bytes(b"old tagged copy")  # crashed run
+    IDENTIFIERS["2026-10-01_1_00_ours.jpg"] = "ours"
+    (folder / "2026-10-01_1_01_theirs.jpg").write_bytes(b"something else")
+    (folder / "2026-10-01_1_02_doc.pdf").write_bytes(b"P")  # identical untagged leftover
+    respx.get(f"{CDN}/ours.jpg").respond(200, content=b"O")
+    respx.get(f"{CDN}/theirs.jpg").respond(200, content=b"T")
+    respx.get(f"{CDN}/doc.pdf").respond(200, content=b"P")
 
-    run_downloads(store, cfg, {})  # feed name unknown → falls back to the feed key
+    run_downloads(store, cfg)
     paths = dict(store.db.execute("SELECT media_id, local_path FROM media").fetchall())
-    assert paths["same"].endswith("2026-10-01_1_00_same.jpg")
-    assert paths["diff"].endswith("2026-10-01_1_01_diff_diff.jpg")
-    assert (folder / "2026-10-01_1_01_diff.jpg").read_bytes() == b"something else"
+    assert paths["ours"].endswith("2026-10-01_1_00_ours.jpg")
+    assert (folder / "2026-10-01_1_00_ours.jpg").read_bytes() == b"O"  # replaced
+    assert paths["theirs"].endswith("2026-10-01_1_01_theirs_theirs.jpg")
+    assert (folder / "2026-10-01_1_01_theirs.jpg").read_bytes() == b"something else"
+    assert paths["doc"].endswith("2026-10-01_1_02_doc.pdf")
     assert sorted(p.name for p in folder.iterdir()) == [
-        "2026-10-01_1_00_same.jpg",
-        "2026-10-01_1_01_diff.jpg",
-        "2026-10-01_1_01_diff_diff.jpg",
+        "2026-10-01_1_00_ours.jpg",
+        "2026-10-01_1_01_theirs.jpg",
+        "2026-10-01_1_01_theirs_theirs.jpg",
+        "2026-10-01_1_02_doc.pdf",
     ]
+
+
+def test_tagging_happens_before_rename_and_is_recorded(store, cfg, fake_exiftool):
+    add_posts(
+        store,
+        post(1, "2026-10-01 17:00:00", media=["a"], entities=[5000, 100], text="<p>Hi</p>"),
+        media=[digital_content("a")],
+    )
+    store.upsert_feed(Feed("child", 100, "Ann Doe", (100,)))
+    store.db.execute(
+        "UPDATE post_entities SET entity_type='child', name='Ann Doe' WHERE entity_id=100"
+    )
+    respx.get(f"{CDN}/a.jpg").respond(200, content=b"A")
+    run_downloads(store, cfg)
+
+    name, info = fake_exiftool["a"]
+    assert name.endswith(".part.jpg")  # tagged as the temp file, renamed afterwards
+    assert info.caption == "Hi" and info.people == ["Ann Doe"] and info.headline == FRAME.name
+    assert info.when.isoformat() == "2026-10-01T10:00:00-07:00" and info.date_source == "posted"
+    row = store.db.execute(
+        "SELECT resolved_datetime, date_source, metadata_at FROM media"
+    ).fetchone()
+    assert row["resolved_datetime"] == "2026-10-01T10:00:00-07:00"
+    assert row["date_source"] == "posted" and row["metadata_at"]
 
 
 def test_limit_and_draft_hold(store, cfg):
@@ -194,6 +246,6 @@ def test_limit_and_draft_hold(store, cfg):
     )
     for x in "abcd":
         respx.get(f"{CDN}/{x}.jpg").respond(200, content=x.encode())
-    assert run_downloads(store, cfg, {}, limit=2).downloaded == 2
-    assert run_downloads(store, cfg, {}).downloaded == 1  # c; d is a young draft
+    assert run_downloads(store, cfg, limit=2).downloaded == 2
+    assert run_downloads(store, cfg).downloaded == 1  # c; d is a young draft
     assert store.media_counts() == {"downloaded": 3, "pending": 1}

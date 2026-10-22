@@ -17,7 +17,7 @@ from pathlib import Path
 from remini_dl.feeds import Feed
 from remini_dl.models import Entity, Post
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -77,12 +77,14 @@ CREATE TABLE IF NOT EXISTS media (
     attempts          INTEGER NOT NULL DEFAULT 0,
     last_error        TEXT,
     local_path        TEXT,
-    sha256            TEXT,
+    sha256            TEXT,                   -- of the bytes as served by the CDN (before tagging)
     bytes             INTEGER,
-    resolved_datetime TEXT,
-    date_source       TEXT,
+    resolved_datetime TEXT,                   -- local ISO time written into the file
+    date_source       TEXT,                   -- container | posted | event
     first_seen_at     TEXT NOT NULL,
-    downloaded_at     TEXT
+    downloaded_at     TEXT,
+    metadata_at       TEXT,                   -- when tags were last written successfully
+    metadata_error    TEXT
 );
 CREATE INDEX IF NOT EXISTS media_status ON media (status);
 
@@ -95,6 +97,23 @@ CREATE TABLE IF NOT EXISTS runs (
     error       TEXT
 );
 """
+
+
+# version -> statements upgrading from version - 1
+MIGRATIONS = {
+    2: [
+        "ALTER TABLE media ADD COLUMN metadata_at TEXT",
+        "ALTER TABLE media ADD COLUMN metadata_error TEXT",
+    ],
+}
+
+# Media joined with everything layout/dating needs about its post.
+MEDIA_SELECT = """
+    SELECT m.*, p.group_id, p.is_draft, p.time_created, p.event_date,
+           p.first_time_created, p.first_event_date,
+           (SELECT min(q.first_time_created) FROM posts q WHERE q.group_id = p.group_id)
+               AS album_first_time_created
+    FROM media m JOIN posts p USING (post_id)"""
 
 
 def utc_iso(ts: dt.datetime) -> str:
@@ -121,11 +140,24 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
-        version = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        if version is None:
+        row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if row is None:
             self.db.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
-        elif int(version[0]) != SCHEMA_VERSION:
-            raise RuntimeError(f"database schema {version[0]} != expected {SCHEMA_VERSION}")
+        else:
+            self._migrate(int(row[0]))
+
+    def _migrate(self, version: int) -> None:
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"database schema {version} is newer than this code ({SCHEMA_VERSION})"
+            )
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            with self.transaction():
+                for statement in MIGRATIONS[target]:
+                    self.db.execute(statement)
+                self.db.execute(
+                    "UPDATE meta SET value=? WHERE key='schema_version'", (str(target),)
+                )
 
     def close(self) -> None:
         self.db.close()
@@ -254,19 +286,72 @@ class Store:
     ) -> list[sqlite3.Row]:
         """Media to fetch, oldest post first. Drafts wait until first seen as created before
         draft_cutoff (timeCreation moves when teachers edit, so the first value is used)."""
-        sql = """
-            SELECT m.*, p.group_id, p.is_draft, p.time_created, p.event_date,
-                   p.first_time_created, p.first_event_date
-            FROM media m JOIN posts p USING (post_id)
+        sql = (
+            MEDIA_SELECT
+            + """
             WHERE m.status = 'pending' AND m.attempts < ?
               AND (p.is_draft = 0 OR p.first_time_created <= ?)
               AND (? OR m.type != 'datafile')
             ORDER BY p.first_time_created, p.post_id, m.position"""
+        )
         params: list = [max_attempts, utc_iso(draft_cutoff), int(include_datafiles)]
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
         return self.db.execute(sql, params).fetchall()
+
+    def downloaded_media(self, *, only_untagged: bool) -> list[sqlite3.Row]:
+        sql = MEDIA_SELECT + " WHERE m.status = 'downloaded'"
+        if only_untagged:
+            sql += " AND m.metadata_at IS NULL"
+        return self.db.execute(sql + " ORDER BY p.first_time_created, m.position").fetchall()
+
+    def post_context(self, post_id: int, my_children: set[int]) -> dict:
+        """Caption, author, classrooms and which of my children are tagged."""
+        post = self.db.execute(
+            "SELECT text_plain, creator_name, is_draft, group_id FROM posts WHERE post_id=?",
+            (post_id,),
+        ).fetchone()
+        caption = post["text_plain"]
+        if not caption and post["group_id"] is not None:
+            # Class albums are one post per photo with the caption on just one of them.
+            row = self.db.execute(
+                """SELECT text_plain FROM posts WHERE group_id=? AND text_plain != ''
+                   ORDER BY first_time_created, post_id LIMIT 1""",
+                (post["group_id"],),
+            ).fetchone()
+            caption = row[0] if row else ""
+        entities = self.db.execute(
+            "SELECT entity_id, entity_type, name FROM post_entities WHERE post_id=? ORDER BY name",
+            (post_id,),
+        ).fetchall()
+        return {
+            "caption": caption,
+            "creator": post["creator_name"],
+            "is_draft": bool(post["is_draft"]),
+            "frames": [e["name"] for e in entities if e["entity_type"] == "frame" and e["name"]],
+            "children": [
+                e["name"]
+                for e in entities
+                if e["entity_type"] == "child" and e["entity_id"] in my_children and e["name"]
+            ],
+        }
+
+    def my_children(self) -> set[int]:
+        return {r[0] for r in self.db.execute("SELECT entity_id FROM feeds WHERE kind='child'")}
+
+    def feed_names(self) -> dict[str, str]:
+        return {r["key"]: r["name"] for r in self.db.execute("SELECT key, name FROM feeds")}
+
+    def record_metadata(
+        self, media_id: str, *, when: str | None, source: str | None, error: str | None
+    ) -> None:
+        self.db.execute(
+            """UPDATE media SET resolved_datetime=?, date_source=?,
+                   metadata_at=CASE WHEN ? IS NULL THEN ? ELSE metadata_at END, metadata_error=?
+               WHERE media_id=?""",
+            (when, source, error, now_iso(), error, media_id),
+        )
 
     def held_drafts(self, *, draft_cutoff: dt.datetime) -> int:
         return self.db.execute(

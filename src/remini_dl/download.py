@@ -19,6 +19,8 @@ from pathlib import Path
 
 import httpx
 
+from remini_dl import metadata
+from remini_dl.annotate import Annotation, Annotator
 from remini_dl.client import USER_AGENT
 from remini_dl.config import Config
 from remini_dl.layout import media_relpath
@@ -38,7 +40,7 @@ class PermanentError(Exception):
 @dataclass
 class Fetched:
     path: Path
-    sha256: str
+    sha256: str  # of the bytes as served, before tagging
     bytes: int
 
 
@@ -47,6 +49,7 @@ class DownloadStats:
     downloaded: int = 0
     bytes: int = 0
     failed: int = 0
+    tag_errors: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -60,11 +63,12 @@ class Downloader:
     def close(self) -> None:
         self.http.close()
 
-    def fetch(self, url: str, dest: Path) -> Fetched:
-        """Download `url` to `dest` atomically, retrying transient failures."""
+    def fetch(self, url: str, dest: Path, prepare: Callable[[Path], None] | None = None) -> Fetched:
+        """Download `url` to `dest` atomically, retrying transient failures. `prepare` runs on
+        the complete temporary file just before it is renamed into place (used for tagging)."""
         for attempt in range(RETRIES_PER_RUN + 1):
             try:
-                return self._fetch_once(url, dest)
+                return self._fetch_once(url, dest, prepare)
             except PermanentError:
                 raise
             except (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError) as e:
@@ -75,9 +79,9 @@ class Downloader:
                 time.sleep(wait)
         raise AssertionError("unreachable")
 
-    def _fetch_once(self, url: str, dest: Path) -> Fetched:
+    def _fetch_once(self, url: str, dest: Path, prepare: Callable[[Path], None] | None) -> Fetched:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".part")
+        part = dest.with_name(f"{dest.stem}.part{dest.suffix}")  # keeps the type-revealing suffix
         digest = hashlib.sha256()
         size = 0
         try:
@@ -97,6 +101,8 @@ class Downloader:
                 raise ValueError(f"truncated: got {size} of {expected} bytes")
             if size == 0:
                 raise ValueError("empty response")
+            if prepare is not None:
+                prepare(part)
             os.replace(part, dest)
         finally:
             part.unlink(missing_ok=True)
@@ -106,7 +112,6 @@ class Downloader:
 def run_downloads(
     store: Store,
     config: Config,
-    feed_names: dict[str, str],
     *,
     limit: int | None = None,
     downloader: Downloader | None = None,
@@ -127,21 +132,32 @@ def run_downloads(
     out_dir = config.out_dir
     own = downloader is None
     dl = downloader or Downloader(config)
+    annotator = Annotator(store, config)
+    contexts = {row["media_id"]: annotator.context(row) for row in queue}  # DB reads stay here
 
     def job(row) -> tuple:
-        feed_name = feed_names.get(row["feed_key"], row["feed_key"])
-        rel = media_relpath(row, feed_name, config.tz, config.layout)
-        dest = out_dir / rel
+        mid = row["media_id"]
+        feed_name = annotator.feed_names.get(row["feed_key"], row["feed_key"])
+        dest = out_dir / media_relpath(row, feed_name, config.tz, config.layout)
+        taggable = metadata.is_taggable(dest.suffix.lstrip("."))
+        annotation: list[Annotation] = []
+
+        def prepare(part: Path) -> None:
+            # Untaggable types (pdf, docx) still get the resolved date as their mtime.
+            annotation.append(annotator.annotate(part, row, contexts[mid]))
+
         try:
-            if dest.exists():
-                # Leftover from a run that died between rename and DB update, or a name clash.
-                result = dl.fetch(row["url"], _alt_path(dest, row["media_id"]))
-                if _sha256(dest) == result.sha256:
-                    result.path.unlink()
+            if dest.exists() and taggable and metadata.read_identifier(dest) == mid:
+                # Our own file from a run that died between rename and DB update: replace it.
+                result = dl.fetch(row["url"], dest, prepare)
+            elif dest.exists():
+                result = dl.fetch(row["url"], _alt_path(dest, mid), prepare)
+                if not taggable and _sha256(dest) == result.sha256:
+                    result.path.unlink()  # identical untagged leftover
                     result.path = dest
             else:
-                result = dl.fetch(row["url"], dest)
-            outcome = ("ok", result)
+                result = dl.fetch(row["url"], dest, prepare)
+            outcome = ("ok", (result, annotation[-1] if annotation else None))
         except PermanentError as e:
             outcome = ("permanent", str(e))
         except Exception as e:  # noqa: BLE001 — recorded per media, retried next run
@@ -157,6 +173,11 @@ def run_downloads(
         for i, (row, (kind, value)) in enumerate(results, start=1):
             mid = row["media_id"]
             if kind == "ok":
+                value, ann = value
+                if ann is not None:
+                    annotator.record(mid, ann)
+                    if ann.error:
+                        stats.tag_errors += 1
                 rel = value.path.relative_to(out_dir).as_posix()
                 store.db.execute(
                     """UPDATE media SET status='downloaded', local_path=?, sha256=?,

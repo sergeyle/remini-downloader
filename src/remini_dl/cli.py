@@ -10,6 +10,7 @@ from pathlib import Path
 
 import typer
 
+from remini_dl.annotate import Annotator
 from remini_dl.auth import load_credentials, save_credentials
 from remini_dl.client import AuthError, Client, SessionExpired
 from remini_dl.config import Config, load_config
@@ -259,7 +260,6 @@ def _download(cfg: Config, limit: int | None) -> int:
         return EXIT_FATAL
     store = Store(cfg.db_path)
     run_id = store.start_run("download")
-    names = {r["key"]: r["name"] for r in store.db.execute("SELECT key, name FROM feeds")}
     started = dt.datetime.now()
 
     def progress(i: int, total: int, media_id: str) -> None:
@@ -269,14 +269,15 @@ def _download(cfg: Config, limit: int | None) -> int:
 
     stats = DownloadStats()
     try:
-        stats = run_downloads(store, cfg, names, limit=limit, on_progress=progress)
+        stats = run_downloads(store, cfg, limit=limit, on_progress=progress)
     except Exception as e:
         logging.getLogger("remini_dl").exception("download failed")
         _finish(store, run_id, vars(stats), f"{type(e).__name__}: {e}")
         return EXIT_FATAL
     counts = store.media_counts()
     typer.echo(
-        f"Downloaded {stats.downloaded} files ({stats.bytes / 1e6:.1f} MB), {stats.failed} failed. "
+        f"Downloaded {stats.downloaded} files ({stats.bytes / 1e6:.1f} MB), {stats.failed} failed, "
+        f"{stats.tag_errors} tagging errors. "
         f"Totals: {counts.get('downloaded', 0)} downloaded, {counts.get('pending', 0)} pending, "
         f"{counts.get('failed', 0)} failed."
     )
@@ -284,6 +285,37 @@ def _download(cfg: Config, limit: int | None) -> int:
         typer.echo(f"  ! {err}", err=True)
     _finish(store, run_id, {**vars(stats), "errors": stats.errors[:50]}, None)
     return EXIT_PARTIAL if stats.failed else 0
+
+
+@app.command("rewrite-metadata")
+def rewrite_metadata(
+    all_files: bool = typer.Option(
+        False, "--all", help="Re-tag every downloaded file, not just untagged/failed ones"
+    ),
+) -> None:
+    """(Re)write dates and tags into files that are already downloaded."""
+    cfg = state.config
+    try:
+        with run_lock(cfg.state_dir / "sync.lock"):
+            store = Store(cfg.db_path)
+            annotator = Annotator(store, cfg)
+            rows = store.downloaded_media(only_untagged=not all_files)
+            done = missing = errors = 0
+            for row in rows:
+                path = cfg.out_dir / row["local_path"]
+                if not path.exists():
+                    missing += 1  # cleaned up by the user: fine, never re-fetched
+                    continue
+                ann = annotator.annotate(path, row, annotator.context(row))
+                annotator.record(row["media_id"], ann)
+                errors += bool(ann.error)
+                done += 1
+            store.close()
+    except AlreadyRunning as e:
+        typer.echo(f"Skipping: {e}")
+        raise typer.Exit(0) from e
+    typer.echo(f"Tagged {done} files ({errors} errors); {missing} no longer on disk.")
+    raise typer.Exit(EXIT_PARTIAL if errors else 0)
 
 
 if __name__ == "__main__":

@@ -183,3 +183,17 @@ def test_first_seen_dates_survive_publish_and_drive_draft_clock(store):
         "2026-10-01T10:00:00+00:00",
         "2026-09-30",
     )
+
+
+def test_album_caption_shared_with_captionless_posts(store):
+    pg = page(
+        post(1, "2026-10-01 10:00:00", media=["a"], group=77, text="<p>Garden day</p>"),
+        post(2, "2026-10-01 10:00:01", media=["b"], group=77, text=""),
+        post(3, "2026-10-01 10:00:02", media=["c"], group=None, text=""),
+        media=[digital_content(x) for x in "abc"],
+    )
+    with store.transaction():
+        store.upsert_feed(FRAME)
+        upsert_all(store, FRAME, pg)
+    assert store.post_context(2, set())["caption"] == "Garden day"
+    assert store.post_context(3, set())["caption"] == ""
