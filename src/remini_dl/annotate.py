@@ -29,12 +29,23 @@ class Annotator:
     def __init__(self, store: Store, config: Config) -> None:
         self.store = store
         self.config = config
-        self.feed_names = store.feed_names()
         self.my_children = store.my_children()
+        self.feed_names = store.feed_names()  # as in Remini: folder paths depend on these
+        # Tag headlines: personal feeds are named after the child, so use the canonical name.
+        self.headlines = {
+            key: config.child_names.get(int(key.split("-", 1)[1]), name)
+            if key.startswith("child-")
+            else name
+            for key, name in self.feed_names.items()
+        }
 
     def context(self, row: Mapping[str, Any]) -> dict:
-        """Everything read from the DB; call on the DB thread."""
-        return self.store.post_context(row["post_id"], self.my_children)
+        """Everything read from the DB; call on the DB thread. `children` holds canonical names
+        (config child_names, falling back to the Remini name)."""
+        ctx = self.store.post_context(row["post_id"], self.my_children)
+        names = self.config.child_names
+        ctx["children"] = sorted({names.get(cid, name) for cid, name in ctx["children"]})
+        return ctx
 
     def annotate(self, path: Path, row: Mapping[str, Any], ctx: dict) -> Annotation:
         """Date + tag one file in place. Never raises: tagging problems must not lose a download."""
@@ -49,7 +60,7 @@ class Annotator:
             album_first_time_created=_ts(row["album_first_time_created"]),
             container_time=container,
         )
-        headline = self.feed_names.get(row["feed_key"], "")
+        headline = self.headlines.get(row["feed_key"], "")
         keywords = ["Remini", *ctx["frames"]]
         if headline and headline not in keywords:
             keywords.append(headline)

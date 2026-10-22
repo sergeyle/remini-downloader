@@ -17,7 +17,7 @@ from pathlib import Path
 from remini_dl.feeds import Feed
 from remini_dl.models import Entity, Post
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS media_status ON media (status);
 
+CREATE TABLE IF NOT EXISTS exports (
+    media_id    TEXT PRIMARY KEY REFERENCES media,
+    path        TEXT NOT NULL,                -- relative to library_dir
+    people      TEXT NOT NULL,                -- JSON list written into the copy
+    exported_at TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY,
     started_at  TEXT NOT NULL,
@@ -104,6 +112,11 @@ MIGRATIONS = {
     2: [
         "ALTER TABLE media ADD COLUMN metadata_at TEXT",
         "ALTER TABLE media ADD COLUMN metadata_error TEXT",
+    ],
+    3: [
+        """CREATE TABLE IF NOT EXISTS exports (
+            media_id TEXT PRIMARY KEY REFERENCES media, path TEXT NOT NULL,
+            people TEXT NOT NULL, exported_at TEXT NOT NULL, updated_at TEXT NOT NULL)""",
     ],
 }
 
@@ -331,7 +344,7 @@ class Store:
             "is_draft": bool(post["is_draft"]),
             "frames": [e["name"] for e in entities if e["entity_type"] == "frame" and e["name"]],
             "children": [
-                e["name"]
+                (e["entity_id"], e["name"])
                 for e in entities
                 if e["entity_type"] == "child" and e["entity_id"] in my_children and e["name"]
             ],

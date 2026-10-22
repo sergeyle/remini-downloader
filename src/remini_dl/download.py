@@ -9,7 +9,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
-import os
 import random
 import time
 from collections.abc import Callable
@@ -24,6 +23,7 @@ from remini_dl.annotate import Annotation, Annotator
 from remini_dl.client import USER_AGENT
 from remini_dl.config import Config
 from remini_dl.layout import media_relpath
+from remini_dl.staging import new_staging_file, publish
 from remini_dl.store import Store, now_iso
 
 log = logging.getLogger(__name__)
@@ -64,8 +64,8 @@ class Downloader:
         self.http.close()
 
     def fetch(self, url: str, dest: Path, prepare: Callable[[Path], None] | None = None) -> Fetched:
-        """Download `url` to `dest` atomically, retrying transient failures. `prepare` runs on
-        the complete temporary file just before it is renamed into place (used for tagging)."""
+        """Download `url` to `dest` atomically, retrying transient failures. The file is fetched
+        and `prepare`d (tagged) in local staging, then published to `dest` in one copy."""
         for attempt in range(RETRIES_PER_RUN + 1):
             try:
                 return self._fetch_once(url, dest, prepare)
@@ -80,8 +80,9 @@ class Downloader:
         raise AssertionError("unreachable")
 
     def _fetch_once(self, url: str, dest: Path, prepare: Callable[[Path], None] | None) -> Fetched:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(f"{dest.stem}.part{dest.suffix}")  # keeps the type-revealing suffix
+        local = new_staging_file(
+            self.config.state_dir, dest.suffix
+        )  # suffix tells exiftool the type
         digest = hashlib.sha256()
         size = 0
         try:
@@ -92,7 +93,7 @@ class Downloader:
                 if "text/html" in resp.headers.get("content-type", ""):
                     raise ValueError("got an HTML page instead of media")
                 expected = resp.headers.get("content-length")
-                with open(part, "wb") as f:
+                with open(local, "wb") as f:
                     for chunk in resp.iter_bytes(CHUNK):
                         f.write(chunk)
                         digest.update(chunk)
@@ -102,10 +103,10 @@ class Downloader:
             if size == 0:
                 raise ValueError("empty response")
             if prepare is not None:
-                prepare(part)
-            os.replace(part, dest)
+                prepare(local)
+            publish(local, dest)
         finally:
-            part.unlink(missing_ok=True)
+            local.unlink(missing_ok=True)
         return Fetched(dest, digest.hexdigest(), size)
 
 

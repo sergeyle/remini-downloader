@@ -21,6 +21,9 @@ download_delay: 1.5             # seconds between downloads (+ jitter)
 download_concurrency: 1
 max_downloads_per_run: null     # cap per run; null = no cap
 include_datafiles: true         # PDFs / .docx attachments
+child_names: {}                 # e.g. {100002: Sam, 100003: Max}; face labels use these
+library_dir: null               # curated copies showing my children, e.g. /data/library
+library_layout: "{yyyy}/{date}/{name}"
 face_threshold: 0.41            # faces extra: min similarity to count as one of my children
 ping_url: null                  # e.g. https://hc-ping.com/<uuid>; gets /<exit code> after each sync
 

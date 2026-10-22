@@ -6,4 +6,4 @@
 # on exit codes 1 (some downloads failed), 2 (login expired: re-run `login`), 3 (fatal).
 set -u
 cd /volume1/docker/remini-dl || exit 3
-/usr/local/bin/docker compose run --rm remini-dl sync
+/usr/local/bin/docker compose run --rm remini-dl run

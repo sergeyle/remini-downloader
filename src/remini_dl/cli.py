@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from remini_dl.download import MAX_ATTEMPTS, DownloadStats, run_downloads
 from remini_dl.feeds import Feed, local_date, select_feeds, walk_feed
 from remini_dl.lock import AlreadyRunning, run_lock
 from remini_dl.models import parse_profile
+from remini_dl.staging import edit_in_place
 from remini_dl.store import Store
 from remini_dl.sync import sync_all
 
@@ -161,15 +163,78 @@ def sync(
     limit = max_downloads if max_downloads is not None else cfg.max_downloads_per_run
     try:
         with run_lock(cfg.state_dir / "sync.lock"):
-            code = _sync(cfg, since_date, dry_run=dry_run, full=full, feed_filter=feed)
-            if code in (0, EXIT_PARTIAL) and download and not dry_run:
-                code = max(code, _download(cfg, limit))
+            code = _sync_and_download(cfg, since_date, dry_run, full, feed, download, limit)
     except AlreadyRunning as e:
         typer.echo(f"Skipping: {e}")
         raise typer.Exit(0) from e
     if not dry_run:
         _ping(cfg, code)
     raise typer.Exit(code)
+
+
+def _sync_and_download(
+    cfg: Config,
+    since: dt.date,
+    dry_run: bool,
+    full: bool,
+    feeds: list[str],
+    download: bool,
+    limit: int | None,
+) -> int:
+    code = _sync(cfg, since, dry_run=dry_run, full=full, feed_filter=feeds)
+    if code in (0, EXIT_PARTIAL) and download and not dry_run:
+        code = max(code, _download(cfg, limit))
+    return code
+
+
+@app.command("run")
+def run_all() -> None:
+    """Scheduled job: sync + download, then (if available) face scan + match, then export."""
+    cfg = state.config
+    log = logging.getLogger("remini_dl")
+    try:
+        with run_lock(cfg.state_dir / "sync.lock"):
+            code = _sync_and_download(
+                cfg, cfg.since, False, False, [], True, cfg.max_downloads_per_run
+            )
+            if code in (0, EXIT_PARTIAL):
+                code = max(code, _faces_and_export(cfg, log))
+    except AlreadyRunning as e:
+        typer.echo(f"Skipping: {e}")
+        raise typer.Exit(0) from e
+    _ping(cfg, code)
+    raise typer.Exit(code)
+
+
+def _faces_and_export(cfg: Config, log: logging.Logger) -> int:
+    try:
+        from remini_dl import faces
+    except ImportError:
+        faces = None  # image without the faces extra: export Remini-tagged media only
+    try:
+        if faces is not None and (cfg.state_dir / "faces.sqlite").exists():
+            stats = faces.scan(cfg)
+            typer.echo(
+                f"Faces: scanned {stats.get('images', 0)} images, {stats.get('faces', 0)} faces"
+            )
+            try:
+                _, summary = faces.match(cfg, faces.MatchParams(threshold=cfg.face_threshold))
+                typer.echo(f"Faces: photos matched {summary['photos_matched']}")
+            except ValueError as e:  # no labels yet
+                typer.echo(f"Faces: matching skipped ({e})")
+        if cfg.library_dir is not None:
+            from remini_dl import library
+
+            store = Store(cfg.db_path)
+            try:
+                stats = library.export(cfg, store)
+            finally:
+                store.close()
+            typer.echo("Export: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+    except Exception:
+        log.exception("faces/export failed")
+        return EXIT_PARTIAL  # downloads are safe; retried next run
+    return 0
 
 
 def _ping(cfg: Config, code: int) -> None:
@@ -319,7 +384,8 @@ def rewrite_metadata(
                 if not path.exists():
                     missing += 1  # cleaned up by the user: fine, never re-fetched
                     continue
-                ann = annotator.annotate(path, row, annotator.context(row))
+                with edit_in_place(path, cfg.state_dir) as local:  # no in-place edits on SMB
+                    ann = annotator.annotate(local, row, annotator.context(row))
                 annotator.record(row["media_id"], ann)
                 errors += bool(ann.error)
                 done += 1
@@ -329,6 +395,33 @@ def rewrite_metadata(
         raise typer.Exit(0) from e
     typer.echo(f"Tagged {done} files ({errors} errors); {missing} no longer on disk.")
     raise typer.Exit(EXIT_PARTIAL if errors else 0)
+
+
+@app.command("export")
+def export_cmd(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report what would be exported"),
+) -> None:
+    """Copy photos/videos showing my children (face-matched or Remini-tagged) to library_dir."""
+    from remini_dl import library
+
+    cfg = state.config
+    try:
+        # A dry run only reads, so it may run alongside a sync.
+        with nullcontext() if dry_run else run_lock(cfg.state_dir / "sync.lock"):
+            store = Store(cfg.db_path)
+            try:
+                stats = library.export(cfg, store, dry_run=dry_run)
+            finally:
+                store.close()
+    except AlreadyRunning as e:
+        typer.echo(f"Skipping: {e}")
+        raise typer.Exit(0) from e
+    except (ValueError, FileNotFoundError) as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(EXIT_FATAL) from e
+    typer.echo(
+        ("Dry run: " if dry_run else "") + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
+    )
 
 
 faces_app = typer.Typer(no_args_is_help=True, help="Face detection and clustering (extra: faces)")

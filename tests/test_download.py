@@ -30,7 +30,7 @@ def fake_exiftool(monkeypatch):
     tagged = {}
 
     def write(path, info, keep_container_dates=False):
-        tagged[info.media_id] = (path.name, info)
+        tagged[info.media_id] = (path, info)
 
     monkeypatch.setattr("remini_dl.metadata.write", write)
     monkeypatch.setattr("remini_dl.metadata.read_identifier", lambda p: IDENTIFIERS.get(p.name))
@@ -135,7 +135,8 @@ def test_fetch_rejects_truncated_and_html(tmp_path, cfg):
     respx.get(f"{CDN}/h.jpg").respond(200, html="<html>login</html>")
     with pytest.raises(ValueError, match="HTML"):
         Downloader(cfg).fetch(f"{CDN}/h.jpg", tmp_path / "h.jpg")
-    assert [p.name for p in tmp_path.iterdir()] == ["out"]  # nothing written, no .part files
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == []
+    assert not list((cfg.state_dir / "staging").iterdir())  # staging cleaned up
 
 
 def test_run_downloads_records_success_and_failures(store, cfg):
@@ -225,8 +226,8 @@ def test_tagging_happens_before_rename_and_is_recorded(store, cfg, fake_exiftool
     respx.get(f"{CDN}/a.jpg").respond(200, content=b"A")
     run_downloads(store, cfg)
 
-    name, info = fake_exiftool["a"]
-    assert name.endswith(".part.jpg")  # tagged as the temp file, renamed afterwards
+    path, info = fake_exiftool["a"]
+    assert path.parent == cfg.state_dir / "staging"  # tagged locally, never on the share
     assert info.caption == "Hi" and info.people == ["Ann Doe"] and info.headline == FRAME.name
     assert info.when.isoformat() == "2026-10-01T10:00:00-07:00" and info.date_source == "posted"
     row = store.db.execute(
@@ -249,3 +250,18 @@ def test_limit_and_draft_hold(store, cfg):
     assert run_downloads(store, cfg, limit=2).downloaded == 2
     assert run_downloads(store, cfg).downloaded == 1  # c; d is a young draft
     assert store.media_counts() == {"downloaded": 3, "pending": 1}
+
+
+def test_child_names_change_tags_but_never_paths(store, cfg, fake_exiftool):
+    child = Feed("child", 100, "Ann (Annie) Doe", (100,))
+    pg = parse_feed(
+        news_feed([post(1, "2026-10-01 17:00:00", media=["a"], group=None)], [digital_content("a")])
+    )
+    with store.transaction():
+        store.upsert_feed(child)
+        store.upsert_post(pg.posts[0], child, pg.entities)
+    respx.get(f"{CDN}/a.jpg").respond(200, content=b"A")
+    run_downloads(store, cfg.model_copy(update={"child_names": {100: "Annie"}}))
+    local = store.db.execute("SELECT local_path FROM media").fetchone()[0]
+    assert local.startswith("ann-annie-doe/")
+    assert fake_exiftool["a"][1].headline == "Annie"

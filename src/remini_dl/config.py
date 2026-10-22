@@ -46,16 +46,24 @@ class Config(BaseModel):
     # children. 0.41 reviewed as 100% precise on the 2026-10 photo set; `faces match --calibrate`
     # prints a data-driven suggestion.
     face_threshold: float = 0.41
+    # One name per child, used for PersonInImage/keywords and to line face labels up with
+    # Remini tags (face labels must use these names). Default: the name in Remini.
+    child_names: dict[int, str] = Field(default_factory=dict)
+
+    # Curated library: copies of photos/videos showing my children (face-matched or tagged in
+    # Remini), e.g. a Synology Photos folder. None disables `export`.
+    library_dir: Path | None = None
+    library_layout: str = "{yyyy}/{date}/{name}"
 
     # Optional healthchecks.io-style URL: `<ping_url>/<exit code>` is requested after every sync.
     ping_url: str | None = None
 
     layout: str = "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"
 
-    @field_validator("out_dir", "state_dir")
+    @field_validator("out_dir", "state_dir", "library_dir")
     @classmethod
-    def _expand(cls, v: Path) -> Path:
-        return v.expanduser()
+    def _expand(cls, v: Path | None) -> Path | None:
+        return v.expanduser() if v is not None else None
 
     @model_validator(mode="after")
     def _check(self) -> Config:
@@ -85,6 +93,7 @@ def load_config(path: Path | None = None) -> Config:
         ("REMINI_OUT_DIR", "out_dir"),
         ("REMINI_STATE_DIR", "state_dir"),
         ("REMINI_PING_URL", "ping_url"),
+        ("REMINI_LIBRARY_DIR", "library_dir"),
     ):
         if os.environ.get(env):
             data[key] = os.environ[env]

@@ -1,16 +1,20 @@
 # Not a long-running service: run it on a schedule with
-#   docker compose run --rm remini-dl sync
+#   docker compose run --rm remini-dl          (= remini-dl run: sync, faces, export)
 # Paths and ids come from .env (see .env.example).
 services:
   remini-dl:
-    build: .
+    build:
+      context: .
+      target: ${REMINI_TARGET:-faces}     # or "base" for the downloader without face matching
     image: remini-dl:latest
     restart: "no"
     user: "${PUID:-1026}:${PGID:-100}"
     environment:
       TZ: America/Los_Angeles
+      REMINI_LIBRARY_DIR: /data/library
       # REMINI_PING_URL: https://hc-ping.com/<uuid>
     volumes:
       - ${REMINI_OUT:-./out}:/data/out
       - ${REMINI_STATE:-./state}:/data/state
+      - ${REMINI_LIBRARY:-./library}:/data/library
       - ${REMINI_CONFIG_FILE:-./config.docker.yaml}:/config/config.yaml:ro
