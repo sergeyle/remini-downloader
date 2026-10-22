@@ -9,7 +9,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DEFAULT_CONFIG_PATH = Path("config.yaml")
 
@@ -41,6 +41,13 @@ class Config(BaseModel):
     download_concurrency: int = 1
     max_downloads_per_run: int | None = None
     include_datafiles: bool = True
+
+    layout: str = "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"
+
+    @field_validator("out_dir", "state_dir")
+    @classmethod
+    def _expand(cls, v: Path) -> Path:
+        return v.expanduser()
 
     @model_validator(mode="after")
     def _check(self) -> Config:

@@ -255,7 +255,7 @@ class Store:
         """Media to fetch, oldest post first. Drafts wait until first seen as created before
         draft_cutoff (timeCreation moves when teachers edit, so the first value is used)."""
         sql = """
-            SELECT m.*, p.is_draft, p.time_created, p.event_date,
+            SELECT m.*, p.group_id, p.is_draft, p.time_created, p.event_date,
                    p.first_time_created, p.first_event_date
             FROM media m JOIN posts p USING (post_id)
             WHERE m.status = 'pending' AND m.attempts < ?

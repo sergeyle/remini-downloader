@@ -13,6 +13,7 @@ import typer
 from remini_dl.auth import load_credentials, save_credentials
 from remini_dl.client import AuthError, Client, SessionExpired
 from remini_dl.config import Config, load_config
+from remini_dl.download import MAX_ATTEMPTS, DownloadStats, run_downloads
 from remini_dl.feeds import Feed, local_date, select_feeds, walk_feed
 from remini_dl.lock import AlreadyRunning, run_lock
 from remini_dl.models import parse_profile
@@ -24,7 +25,6 @@ app = typer.Typer(no_args_is_help=True, add_completion=False)
 EXIT_PARTIAL = 1
 EXIT_AUTH = 2
 EXIT_FATAL = 3
-MAX_ATTEMPTS = 5
 
 
 @dataclass
@@ -150,13 +150,18 @@ def sync(
     full: bool = typer.Option(False, "--full", help="Ignore watermarks; re-walk back to --since"),
     since: dt.datetime | None = typer.Option(None, formats=["%Y-%m-%d"], help="Default: config"),
     feed: list[str] = typer.Option([], "--feed", help="Only this feed (key or id); repeatable"),
+    download: bool = typer.Option(True, "--download/--no-download", help="Fetch queued media"),
+    max_downloads: int | None = typer.Option(None, help="Cap downloads this run (default: config)"),
 ) -> None:
-    """Walk feeds, record new posts and media, and report what is queued for download."""
+    """Walk feeds, record new posts and media, then download what is queued."""
     cfg = state.config
     since_date = since.date() if since else cfg.since
+    limit = max_downloads if max_downloads is not None else cfg.max_downloads_per_run
     try:
         with run_lock(cfg.state_dir / "sync.lock"):
             code = _sync(cfg, since_date, dry_run=dry_run, full=full, feed_filter=feed)
+            if code in (0, EXIT_PARTIAL) and download and not dry_run:
+                code = max(code, _download(cfg, limit))
     except AlreadyRunning as e:
         typer.echo(f"Skipping: {e}")
         code = 0
@@ -228,6 +233,57 @@ def _finish(store: Store, run_id: int | None, stats: dict, error: str | None) ->
     if run_id is not None:
         store.finish_run(run_id, stats, error)
     store.close()
+
+
+@app.command("download")
+def download_cmd(
+    max_downloads: int | None = typer.Option(None, help="Cap downloads this run (default: config)"),
+) -> None:
+    """Download what is already queued, without walking the feeds."""
+    cfg = state.config
+    limit = max_downloads if max_downloads is not None else cfg.max_downloads_per_run
+    try:
+        with run_lock(cfg.state_dir / "sync.lock"):
+            code = _download(cfg, limit)
+    except AlreadyRunning as e:
+        typer.echo(f"Skipping: {e}")
+        code = 0
+    raise typer.Exit(code)
+
+
+def _download(cfg: Config, limit: int | None) -> int:
+    if not cfg.out_dir.is_dir():
+        typer.echo(
+            f"Output directory {cfg.out_dir} does not exist (is the share mounted?)", err=True
+        )
+        return EXIT_FATAL
+    store = Store(cfg.db_path)
+    run_id = store.start_run("download")
+    names = {r["key"]: r["name"] for r in store.db.execute("SELECT key, name FROM feeds")}
+    started = dt.datetime.now()
+
+    def progress(i: int, total: int, media_id: str) -> None:
+        if i % 25 == 0 or i == total:
+            elapsed = int((dt.datetime.now() - started).total_seconds())
+            typer.echo(f"  {i}/{total}  {elapsed // 60}m{elapsed % 60:02d}s")
+
+    stats = DownloadStats()
+    try:
+        stats = run_downloads(store, cfg, names, limit=limit, on_progress=progress)
+    except Exception as e:
+        logging.getLogger("remini_dl").exception("download failed")
+        _finish(store, run_id, vars(stats), f"{type(e).__name__}: {e}")
+        return EXIT_FATAL
+    counts = store.media_counts()
+    typer.echo(
+        f"Downloaded {stats.downloaded} files ({stats.bytes / 1e6:.1f} MB), {stats.failed} failed. "
+        f"Totals: {counts.get('downloaded', 0)} downloaded, {counts.get('pending', 0)} pending, "
+        f"{counts.get('failed', 0)} failed."
+    )
+    for err in stats.errors[:10]:
+        typer.echo(f"  ! {err}", err=True)
+    _finish(store, run_id, {**vars(stats), "errors": stats.errors[:50]}, None)
+    return EXIT_PARTIAL if stats.failed else 0
 
 
 if __name__ == "__main__":

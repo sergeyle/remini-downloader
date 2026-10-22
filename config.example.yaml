@@ -1,0 +1,25 @@
+# Copy to config.yaml (gitignored) or pass with --config / $REMINI_CONFIG.
+# Every key is optional; defaults are shown.
+
+out_dir: out                    # e.g. ~/nas/remini, or /data/out in Docker
+state_dir: state                # DB, token, lock file
+
+children: auto                  # or a list of child ids (personal feeds)
+frames: auto                    # or a list of frame ids (classrooms)
+exclude_frames: []
+
+since: 2026-08-01               # ignore posts created before this local date
+timezone: America/Los_Angeles
+lookback_days: 14               # incremental runs re-check this far behind the newest post
+draft_grace_days: 14            # download drafts once they are this old
+
+class_page_size: 3              # >5 silently loses posts (API quirk)
+personal_page_size: 60
+
+api_delay: 2.0                  # seconds between API calls (+ jitter)
+download_delay: 1.5             # seconds between downloads (+ jitter)
+download_concurrency: 1
+max_downloads_per_run: null     # cap per run; null = no cap
+include_datafiles: true         # PDFs / .docx attachments
+
+layout: "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"
