@@ -1,0 +1,61 @@
+"""Settings: an optional YAML file, with a few env-var overrides for container paths."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+DEFAULT_CONFIG_PATH = Path("config.yaml")
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    out_dir: Path = Path("out")
+    state_dir: Path = Path("state")
+
+    # Feed selection: "auto" = every child on the account / every frame of the selected children.
+    children: list[int] | Literal["auto"] = "auto"
+    frames: list[int] | Literal["auto"] = "auto"
+    exclude_frames: list[int] = Field(default_factory=list)
+
+    since: dt.date = dt.date(2026, 8, 1)  # ignore posts created before this (local date)
+    timezone: str = "America/Los_Angeles"
+    lookback_days: int = 14  # incremental runs re-walk this far behind the newest known post
+    draft_grace_days: int = 14  # download drafts once they are this old
+
+    # Classroom responses are capped at ~260 posts and numberOfPosts counts albums there;
+    # small pages are the only way to get everything (see findings).
+    class_page_size: int = 3
+    personal_page_size: int = 60
+    max_pages: int = 500
+
+    api_delay: float = 2.0
+    download_delay: float = 1.5
+    download_concurrency: int = 1
+    max_downloads_per_run: int | None = None
+    include_datafiles: bool = True
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+
+def load_config(path: Path | None = None) -> Config:
+    """Load from `path`, $REMINI_CONFIG, or ./config.yaml if present; then apply env overrides."""
+    path = path or (Path(p) if (p := os.environ.get("REMINI_CONFIG")) else None)
+    data: dict = {}
+    if path is not None:
+        data = yaml.safe_load(path.read_text()) or {}
+    elif DEFAULT_CONFIG_PATH.exists():
+        data = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text()) or {}
+    for env, key in (("REMINI_OUT_DIR", "out_dir"), ("REMINI_STATE_DIR", "state_dir")):
+        if os.environ.get(env):
+            data[key] = os.environ[env]
+    return Config.model_validate(data)
