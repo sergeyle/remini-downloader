@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qs
+
+import httpx
+import respx
+
+from remini_dl.client import API_URL, Client, Credentials
 
 CDN = "https://d13veqp8zx2vtq.cloudfront.net/AllUsers"
 
@@ -95,3 +101,35 @@ PROFILE = {
         },
     },
 }
+
+
+LOGIN_OK = {"success": True, "user": {"id": 1, "rsId": "r" * 64, "password": "a" * 40}}
+
+
+def client() -> Client:
+    return Client(Credentials("e", "t"), api_delay=0, jitter=0)
+
+
+def mock_pages(pages: list[dict]) -> respx.Route:
+    """Login, then serve `pages` by pageNum; anything past the end is empty.
+    Replaces any previous mock (respx would otherwise merge routes with the same pattern)."""
+    respx.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        form = parse_qs(request.content.decode())
+        if form["functionName"] == ["reanalysis"]:
+            return httpx.Response(200, json=LOGIN_OK)
+        n = int(form["params[pageNum]"][0])
+        feed = pages[n - 1] if n <= len(pages) else news_feed([])
+        return httpx.Response(200, json={"success": True, "newsFeed": feed})
+
+    return respx.post(API_URL).mock(side_effect=handler)
+
+
+def page_nums(route: respx.Route) -> list[int]:
+    nums = []
+    for call in route.calls:
+        form = parse_qs(call.request.content.decode())
+        if "params[pageNum]" in form:
+            nums.append(int(form["params[pageNum]"][0]))
+    return nums

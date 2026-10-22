@@ -1,16 +1,12 @@
 import datetime as dt
 from urllib.parse import parse_qs
 
-import httpx
-import respx
-from fakes import PROFILE, news_feed, post
+from fakes import PROFILE, client, mock_pages, news_feed, page_nums, post
 
-from remini_dl.client import API_URL, Client, Credentials
 from remini_dl.config import Config
 from remini_dl.feeds import Feed, select_feeds, walk_feed
 from remini_dl.models import parse_profile
 
-LOGIN_OK = {"success": True, "user": {"id": 1, "rsId": "r" * 64, "password": "a" * 40}}
 CHILDREN = parse_profile(PROFILE)
 
 
@@ -25,33 +21,6 @@ def test_select_feeds_explicit_and_excluded():
     assert [f.key for f in select_feeds(CHILDREN, cfg)] == ["child-101"]
     cfg = Config(children="auto", frames=[5000])
     assert [f.key for f in select_feeds(CHILDREN, cfg)] == ["child-100", "child-101", "frame-5000"]
-
-
-def mock_pages(pages: list[dict]) -> respx.Route:
-    """Login, then serve `pages` by pageNum; anything past the end is empty."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        form = parse_qs(request.content.decode())
-        if form["functionName"] == ["reanalysis"]:
-            return httpx.Response(200, json=LOGIN_OK)
-        n = int(form["params[pageNum]"][0])
-        feed = pages[n - 1] if n <= len(pages) else news_feed([])
-        return httpx.Response(200, json={"success": True, "newsFeed": feed})
-
-    return respx.post(API_URL).mock(side_effect=handler)
-
-
-def page_nums(route: respx.Route) -> list[int]:
-    nums = []
-    for call in route.calls:
-        form = parse_qs(call.request.content.decode())
-        if "params[pageNum]" in form:
-            nums.append(int(form["params[pageNum]"][0]))
-    return nums
-
-
-def client() -> Client:
-    return Client(Credentials("e", "t"), api_delay=0, jitter=0)
 
 
 FRAME = Feed("frame", 5000, "Room", (100,))

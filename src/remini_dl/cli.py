@@ -11,14 +11,20 @@ from pathlib import Path
 import typer
 
 from remini_dl.auth import load_credentials, save_credentials
-from remini_dl.client import AuthError, Client
+from remini_dl.client import AuthError, Client, SessionExpired
 from remini_dl.config import Config, load_config
-from remini_dl.feeds import local_date, select_feeds, walk_feed
+from remini_dl.feeds import Feed, local_date, select_feeds, walk_feed
+from remini_dl.lock import AlreadyRunning, run_lock
 from remini_dl.models import parse_profile
+from remini_dl.store import Store
+from remini_dl.sync import sync_all
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
+EXIT_PARTIAL = 1
 EXIT_AUTH = 2
+EXIT_FATAL = 3
+MAX_ATTEMPTS = 5
 
 
 @dataclass
@@ -122,6 +128,106 @@ def discover(
     except AuthError as e:
         typer.echo(f"Auth failed: {e}", err=True)
         raise typer.Exit(EXIT_AUTH) from e
+
+
+def _filter_feeds(feeds: list[Feed], wanted: list[str]) -> list[Feed]:
+    """--feed accepts a key (frame-123) or a bare id."""
+    if not wanted:
+        return feeds
+    picked = [f for f in feeds if f.key in wanted or str(f.id) in wanted]
+    missing = set(wanted) - {f.key for f in picked} - {str(f.id) for f in picked}
+    if missing:
+        typer.echo(
+            f"Unknown feeds (see `remini-dl discover`): {', '.join(sorted(missing))}", err=True
+        )
+        raise typer.Exit(EXIT_FATAL)
+    return picked
+
+
+@app.command()
+def sync(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Walk and report, but save nothing"),
+    full: bool = typer.Option(False, "--full", help="Ignore watermarks; re-walk back to --since"),
+    since: dt.datetime | None = typer.Option(None, formats=["%Y-%m-%d"], help="Default: config"),
+    feed: list[str] = typer.Option([], "--feed", help="Only this feed (key or id); repeatable"),
+) -> None:
+    """Walk feeds, record new posts and media, and report what is queued for download."""
+    cfg = state.config
+    since_date = since.date() if since else cfg.since
+    try:
+        with run_lock(cfg.state_dir / "sync.lock"):
+            code = _sync(cfg, since_date, dry_run=dry_run, full=full, feed_filter=feed)
+    except AlreadyRunning as e:
+        typer.echo(f"Skipping: {e}")
+        code = 0
+    raise typer.Exit(code)
+
+
+def _sync(cfg: Config, since: dt.date, *, dry_run: bool, full: bool, feed_filter: list[str]) -> int:
+    store = Store(cfg.db_path)
+    mode = "dry-run" if dry_run else ("full" if full else "incremental")
+    run_id = None if dry_run else store.start_run(mode)
+    stats: dict = {}
+    try:
+        with _client() as client, store.transaction(rollback=dry_run):
+            client.login_with_token()
+            children = parse_profile(client.adult_profile(dt.date.today().isoformat()))
+            feeds = _filter_feeds(select_feeds(children, cfg), feed_filter)
+            typer.echo(f"{mode} sync of {len(feeds)} feeds, posts since {since}")
+
+            results = sync_all(client, store, feeds, cfg, full=full, since=since)
+
+            typer.echo(
+                f"\n  {'feed':>14}  {'pages':>5} {'seen':>5} {'new':>5} {'chg':>4} {'media+':>6}"
+            )
+            for r in results:
+                line = f"  {r.feed:>14}  {r.pages:>5} {r.posts_seen:>5} {r.new_posts:>5} "
+                line += f"{r.changed_posts:>4} {r.new_media:>6}"
+                typer.echo(line + (f"  ERROR {r.error}" if r.error else ""))
+
+            draft_cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=cfg.draft_grace_days)
+            queue = store.download_queue(
+                draft_cutoff=draft_cutoff,
+                include_datafiles=cfg.include_datafiles,
+                max_attempts=MAX_ATTEMPTS,
+            )
+            by_type = Counter(row["type"] for row in queue)
+            held = store.held_drafts(draft_cutoff=draft_cutoff)
+            stats = {
+                "feeds": len(results),
+                "failed_feeds": [r.feed for r in results if r.error],
+                "new_posts": sum(r.new_posts for r in results),
+                "new_media": sum(r.new_media for r in results),
+                "queued": len(queue),
+                "held_drafts": held,
+                "media_status": store.media_counts(),
+            }
+            typer.echo(
+                f"\nQueued for download: {len(queue)} ({by_type['image']} images, "
+                f"{by_type['video']} videos, {by_type['datafile']} files); "
+                f"{held} draft media held until {cfg.draft_grace_days} days old"
+            )
+            if dry_run:
+                typer.echo("Dry run: nothing was saved.")
+    except (AuthError, SessionExpired) as e:
+        typer.echo(f"Auth failed: {e} — if this persists, run `remini-dl login` again", err=True)
+        _finish(store, run_id, stats, str(e))
+        return EXIT_AUTH
+    except typer.Exit:
+        _finish(store, run_id, stats, "aborted")
+        raise
+    except Exception as e:
+        logging.getLogger("remini_dl").exception("sync failed")
+        _finish(store, run_id, stats, f"{type(e).__name__}: {e}")
+        return EXIT_FATAL
+    _finish(store, run_id, stats, None)
+    return EXIT_PARTIAL if stats.get("failed_feeds") else 0
+
+
+def _finish(store: Store, run_id: int | None, stats: dict, error: str | None) -> None:
+    if run_id is not None:
+        store.finish_run(run_id, stats, error)
+    store.close()
 
 
 if __name__ == "__main__":

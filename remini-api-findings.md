@@ -202,8 +202,7 @@ Run with `scripts/probe.py` plus ad-hoc paging checks; raw data in `probe-out/` 
   feeds. Sunflower alone has 1,079 posts in 2 months, so a full backfill across 19 frames is likely tens of thousands of media files.
 - Posts flagged `isDraft: "1"` appear in class feeds (37 of 1,079 in Sunflower; requested with `getDraft=1`). 44 posts have
   no `isDraft` at all.
-- Minor oddity: the same post set gave a different min `timeCreation` (08-13 vs 08-21) depending on page size, so some
-  posts may carry a different `timeCreation` across responses. Not investigated.
+- `timeCreation` and `eventDate` are **mutable** (confirmed 2026-10-22, see "Drafts get published" below).
 
 ### Other questions
 - **Multiple `entityIdCollection[]`:** works, and returns one merged feed paginated together (3 kids → 60 posts on page 1, nearly all
@@ -219,6 +218,14 @@ Run with `scripts/probe.py` plus ad-hoc paging checks; raw data in `probe-out/` 
   "School Year" catch-alls (mostly text: 0–49 media on page 1). Nearly empty: Enrichment 2023-2024 (5 posts, 0 media), Enrichment 2024-2025
   (1 post), Springfield 1st (10 posts, 1 media so far), Family Engagement (60 posts, 1 media).
 - **Names are HTML-escaped** in `showAdultProfile` (`4&#x27;s AFTERCARE`) → `html.unescape`.
+
+### Drafts get published (2026-10-22)
+- The Oct 16 PE draft album (group 7000001, `eventDate` 10-14, created 10-16 21:33) was **published on Oct 18**. Post IDs stayed the same,
+  `isDraft` went to `"0"`, **`timeCreation` became the publish time (10-18 17:49) and `eventDate` was overwritten to 10-18**.
+  The teacher also added 7 more photos (19 → 26 posts). Published drafts therefore jump to the top of the feed.
+- The Oct 7 draft album (group 7000002) is still a draft, but its `timeCreation` moved from 10-09 03:41 to 10-07 22:38.
+- So the store keeps the **first-seen** `timeCreation`/`eventDate` next to the current values. The draft clock and dating use
+  the first-seen values.
 
 ### Volume since 2026-08-01 (`remini-dl discover --count`, 2026-10-21)
 1,777 posts across 22 feeds (23 drafts). **1,666 unique media: 1,655 images, 4 videos, 7 files** (~1 GB). Almost all of it

@@ -9,7 +9,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_CONFIG_PATH = Path("config.yaml")
 
@@ -28,7 +28,7 @@ class Config(BaseModel):
     since: dt.date = dt.date(2026, 8, 1)  # ignore posts created before this (local date)
     timezone: str = "America/Los_Angeles"
     lookback_days: int = 14  # incremental runs re-walk this far behind the newest known post
-    draft_grace_days: int = 14  # download drafts once they are this old
+    draft_grace_days: int = 14  # download drafts once they are this old (from the DB; no re-walk)
 
     # Classroom responses are capped at ~260 posts and numberOfPosts counts albums there;
     # small pages are the only way to get everything (see findings).
@@ -41,6 +41,17 @@ class Config(BaseModel):
     download_concurrency: int = 1
     max_downloads_per_run: int | None = None
     include_datafiles: bool = True
+
+    @model_validator(mode="after")
+    def _check(self) -> Config:
+        ZoneInfo(self.timezone)  # raises for unknown zones
+        if self.class_page_size > 5:
+            raise ValueError("class_page_size > 5 silently loses posts (see findings)")
+        return self
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / "remini.sqlite"
 
     @property
     def tz(self) -> ZoneInfo:
