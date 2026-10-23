@@ -218,7 +218,7 @@ def _faces_and_export(cfg: Config, log: logging.Logger) -> int:
                 f"Faces: scanned {stats.get('images', 0)} images, {stats.get('faces', 0)} faces"
             )
             try:
-                _, summary = faces.match(cfg, faces.MatchParams(threshold=cfg.face_threshold))
+                _, summary = faces.match(cfg, _match_params(cfg))
                 typer.echo(f"Faces: photos matched {summary['photos_matched']}")
             except ValueError as e:  # no labels yet
                 typer.echo(f"Faces: matching skipped ({e})")
@@ -483,30 +483,73 @@ def faces_label(
 
 @faces_app.command("match")
 def faces_match(
-    threshold: float | None = typer.Option(None, help="Default: config face_threshold"),
-    calibrate: bool = typer.Option(False, help="Use the threshold suggested by the labels"),
-    margin: float = typer.Option(0.05),
-    k: int = typer.Option(5, help="Neighbours averaged per child"),
+    floor: float | None = typer.Option(None, help="Default: config face_floor"),
+    margin: float | None = typer.Option(None, help="Default: config face_margin"),
+    margin_outside: float | None = typer.Option(None, help="Default: config face_margin_outside"),
+    k: int = typer.Option(5, help="Neighbours averaged per reference group"),
 ) -> None:
     """Score every face against the labeled children and write a review sheet."""
     import json
 
     from remini_dl import faces
 
-    if calibrate:
-        threshold = None
-    elif threshold is None:
-        threshold = state.config.face_threshold
-    params = faces.MatchParams(k=k, threshold=threshold, margin=margin)
+    params = _match_params(state.config, floor, margin, margin_outside, k)
     run, summary = faces.match(state.config, params)
     path = faces.match_report(
         state.config,
         run,
         faces.faces_dir(state.config) / f"matches-{run}.html",
-        summary["threshold"],
+        params,
+        summary["flagged_clusters"],
     )
     typer.echo(json.dumps(summary, indent=1))
     typer.echo(f"Report: {path}")
+
+
+@faces_app.command("app")
+def faces_web_app(
+    port: int = typer.Option(8765),
+    host: str = typer.Option(
+        "127.0.0.1", help="Bind address. Use 0.0.0.0 only inside Docker with a localhost-bound port"
+    ),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="Open it in your browser"),
+) -> None:
+    """Local web app: scan, pick your children's clusters, review matches."""
+    import webbrowser
+
+    from remini_dl import review
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        typer.echo(
+            f"Warning: listening on {host}. Anyone who can reach it can see the photos; "
+            "map the port to 127.0.0.1 or use an SSH tunnel.",
+            err=True,
+        )
+    server = review.serve(state.config, _match_params(state.config), port, host)
+    url = f"http://127.0.0.1:{port}/"
+    typer.echo(f"Face tagging app at {url}  (Ctrl-C to stop)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+faces_app.command("review", help="Alias for `faces app`.")(faces_web_app)
+
+
+def _match_params(cfg: Config, floor=None, margin=None, margin_outside=None, k: int = 5):
+    from remini_dl import faces
+
+    return faces.MatchParams(
+        k=k,
+        floor=cfg.face_floor if floor is None else floor,
+        margin=cfg.face_margin if margin is None else margin,
+        margin_outside=cfg.face_margin_outside if margin_outside is None else margin_outside,
+    )
 
 
 if __name__ == "__main__":

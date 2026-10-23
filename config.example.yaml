@@ -24,7 +24,9 @@ include_datafiles: true         # PDFs / .docx attachments
 child_names: {}                 # e.g. {100002: Sam, 100003: Max}; face labels use these
 library_dir: null               # curated copies showing my children, e.g. /data/library
 library_layout: "{yyyy}/{date}/{name}"
-face_threshold: 0.41            # faces extra: min similarity to count as one of my children
+face_floor: 0.30                # faces extra: min similarity to a child's labeled faces
+face_margin: -0.02              # ...and must beat the closest competitor by this in own feeds
+face_margin_outside: 0.10       # ...or by this in other classrooms' feeds
 ping_url: null                  # e.g. https://hc-ping.com/<uuid>; gets /<exit code> after each sync
 
 layout: "{feed}/{yyyy}/{date}_{album}/{date}_{post_id}_{pos:02d}_{mid6}.{ext}"

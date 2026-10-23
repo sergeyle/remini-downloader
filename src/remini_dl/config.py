@@ -42,10 +42,12 @@ class Config(BaseModel):
     max_downloads_per_run: int | None = None
     include_datafiles: bool = True
 
-    # Face matching (extra `faces`): minimum kNN similarity for a face to count as one of my
-    # children. 0.41 reviewed as 100% precise on the 2026-10 photo set; `faces match --calibrate`
-    # prints a data-driven suggestion.
-    face_threshold: float = 0.41
+    # Face matching (extra `faces`). A face is a child if its similarity to the child's labeled
+    # faces is >= face_floor and beats the closest competitor (other child, classmate cluster,
+    # "not mine" faces) by face_margin in the child's own feeds, face_margin_outside elsewhere.
+    face_floor: float = 0.30
+    face_margin: float = -0.02  # reviewed: 216/219 found, 3 false (0.41 cut: 207, 3)
+    face_margin_outside: float = 0.10
     # One name per child, used for PersonInImage/keywords and to line face labels up with
     # Remini tags (face labels must use these names). Default: the name in Remini.
     child_names: dict[int, str] = Field(default_factory=dict)

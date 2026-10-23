@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "face-review",
+      "runtimeExecutable": ".venv/bin/remini-dl",
+      "runtimeArgs": [
+        "faces",
+        "app",
+        "--no-open",
+        "--port",
+        "8765"
+      ],
+      "port": 8765
+    }
+  ]
+}

@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Face tagging</title>
+<style>
+:root {
+  --bg: #f6f6f4; --card: #fff; --fg: #1d1d1b; --mute: #6f6f6a; --line: #e2e1dc;
+  --accent: #2f6fde; --yes: #1f9d55; --no: #d64545; --other: #8a5cd1; --chip: #efeee9;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151515; --card: #1f1f1f; --fg: #ededea; --mute: #9a9a94; --line: #333;
+          --accent: #6b9cff; --yes: #3cc47c; --no: #ff6b6b; --other: #b38cff; --chip: #2a2a2a; }
+}
+* { box-sizing: border-box }
+body { margin: 0; font: 14px/1.4 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg) }
+header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line);
+         padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
+h1 { font-size: 16px; margin: 0 12px 0 0 }
+.meta { color: var(--mute); font-size: 12px }
+.tabs { display: flex; gap: 6px }
+button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--fg);
+         border-radius: 8px; padding: 6px 10px; cursor: pointer }
+button:hover { border-color: var(--accent) }
+button.active { background: var(--accent); border-color: var(--accent); color: #fff }
+button.primary { background: var(--fg); color: var(--bg); border-color: var(--fg) }
+button:disabled { opacity: .5; cursor: progress }
+.spacer { flex: 1 }
+main { padding: 8px 16px 40px; max-width: 1400px; margin: 0 auto }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 12px 0 }
+section h2 { font-size: 15px; margin: 0 }
+.sechead { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px }
+.tile { position: relative; border-radius: 10px; overflow: hidden; border: 3px solid transparent; background: var(--chip) }
+.tile img { width: 100%; aspect-ratio: 1; display: block; cursor: zoom-in }
+.tile .cap { display: flex; justify-content: space-between; font-size: 11px; padding: 2px 6px; color: var(--mute) }
+.tile .out { color: var(--other); font-weight: 600 }
+.tile .acts { position: absolute; top: 4px; right: 4px; display: none; gap: 4px }
+.tile:hover .acts, .tile:focus-within .acts { display: flex }
+.acts button { padding: 2px 7px; font-size: 13px; border-radius: 6px; background: rgba(0,0,0,.6); color: #fff; border: 0 }
+.tile.yes { border-color: var(--yes) } .tile.no { border-color: var(--no) } .tile.other { border-color: var(--other) }
+.tile .badge { position: absolute; left: 4px; top: 4px; font-size: 11px; padding: 1px 6px; border-radius: 6px; color: #fff }
+.tile.yes .badge { background: var(--yes) } .tile.no .badge { background: var(--no) } .tile.other .badge { background: var(--other) }
+.empty { color: var(--mute); padding: 8px 0 }
+.help { font-size: 12px; color: var(--mute) }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: var(--card) }
+#viewer { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; z-index: 20;
+          align-items: center; justify-content: center; flex-direction: column; gap: 10px; padding: 16px }
+#viewer.open { display: flex }
+#views { display: flex; gap: 12px; align-items: center; justify-content: center; max-width: 100%; min-height: 0 }
+#zoom { width: min(320px, 40vw); height: min(320px, 40vw); border-radius: 8px; background: #000; flex: none }
+#stage { position: relative; min-width: 0 }
+#stage img { max-width: min(100%, calc(100vw - 380px)); max-height: calc(100vh - 140px); display: block; border-radius: 6px }
+@media (max-width: 700px) { #views { flex-direction: column } #stage img { max-width: 100%; max-height: 35vh } }
+#boxes { position: absolute; inset: 0 }
+.fbox { position: absolute; border: 2px solid rgba(255,255,255,.75); border-radius: 6px; background: transparent; padding: 0; cursor: pointer }
+.fbox:hover { border-color: #fff; background: rgba(255,255,255,.12) }
+.fbox.current { border: 3px solid #ffd400 }
+.fbox.l-yes { border-color: var(--yes) } .fbox.l-no { border-color: var(--no) } .fbox.l-unsure { border-color: #aaa; border-style: dashed }
+.fbox span { position: absolute; left: 0; top: -18px; font-size: 11px; color: #fff; background: rgba(0,0,0,.7); padding: 0 4px; border-radius: 4px; white-space: nowrap }
+#menu { position: fixed; z-index: 40; display: none; flex-direction: column; gap: 4px; background: #222; border: 1px solid #444; border-radius: 8px; padding: 6px }
+#menu.open { display: flex }
+#menu button { background: #333; color: #fff; border-color: #555; text-align: left }
+#photobar { color: #ddd; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; font-size: 12px }
+#photobar button { background: #2a2a2a; color: #fff; border-color: #444; font-size: 12px; padding: 4px 8px }
+#photobar button.on { background: var(--yes); border-color: var(--yes) }
+.tile.unsure { border-color: #999; border-style: dashed } .tile.unsure .badge { background: #777 }
+#vbar { color: #eee; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center }
+#vbar button { background: #2a2a2a; color: #fff; border-color: #444 }
+#vstate { min-width: 120px; text-align: center; font-weight: 600 }
+#toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
+         padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; z-index: 30; pointer-events: none }
+#toast.show { opacity: 1 }
+nav { display: flex; gap: 4px; flex-wrap: wrap }
+nav button { border-radius: 999px }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 }
+.view { display: none } .view.on { display: block }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px }
+.card { background: var(--card); border: 2px solid var(--line); border-radius: 12px; padding: 10px }
+.card.suggested { border-color: var(--accent) } .card.mine { border-color: var(--yes) }
+.card .faces { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; margin: 6px 0 }
+.card .faces img { width: 100%; aspect-ratio: 1; border-radius: 5px; display: block }
+.card .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center }
+.pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--chip); color: var(--mute) }
+.pill.accent { background: var(--accent); color: #fff } .pill.yes { background: var(--yes); color: #fff }
+.bar { height: 8px; background: var(--chip); border-radius: 99px; overflow: hidden; margin: 8px 0 }
+.bar > div { height: 100%; background: var(--accent); width: 0 }
+#drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 100vw); background: var(--card); border-left: 1px solid var(--line);
+          z-index: 15; transform: translateX(100%); transition: transform .2s; display: flex; flex-direction: column }
+#drawer.open { transform: none }
+#drawer header { position: static } #hist { overflow: auto; padding: 8px 14px }
+.ev { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px }
+.ev .when { color: var(--mute); font-size: 11px; min-width: 56px } .ev.rev { opacity: .5; text-decoration: line-through }
+.ev button { margin-left: auto; padding: 2px 8px; font-size: 12px }
+@media (max-width: 600px) { header { padding: 8px 12px } main { padding: 4px 12px 40px } .grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)) } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Face tagging</h1>
+  <nav id="nav">
+    <button data-view="setup">Setup</button>
+    <button data-view="pick">1 · Your children</button>
+    <button data-view="review">2 · Review matches</button>
+  </nav>
+  <span class="spacer"></span>
+  <button id="undo" title="Undo the last decision (⌘Z / Ctrl+Z)">↶ Undo</button>
+  <button id="histbtn">History</button>
+</header>
+<main>
+  <div class="view" id="v-setup"></div>
+  <div class="view" id="v-pick"></div>
+  <div class="view" id="v-review">
+    <div class="toolbar">
+      <div class="tabs" id="tabs"></div>
+      <span class="meta" id="summary"></span>
+      <span class="spacer"></span>
+      <span class="help">Click a face to open it · <kbd>Y</kbd> it's them · <kbd>N</kbd> not mine · <kbd>S</kbd> not sure · <kbd>O</kbd> other child · <kbd>U</kbd> undo · <kbd>←</kbd><kbd>→</kbd></span>
+      <button class="primary" id="rematch">Re-run matching</button>
+    </div>
+    <div id="main"><p class="empty">Loading…</p></div>
+  </div>
+</main>
+<aside id="drawer" aria-label="History">
+  <header><h1>History</h1><span class="spacer"></span><button id="histclose">Close</button></header>
+  <div id="hist"></div>
+</aside>
+
+<div id="viewer" role="dialog" aria-modal="true">
+  <div id="views">
+    <canvas id="zoom" width="320" height="320" aria-label="zoomed face"></canvas>
+    <div id="stage"><img id="vimg" alt=""><div id="boxes"></div></div>
+  </div>
+  <div id="vbar">
+    <button id="vprev">← Prev</button>
+    <span id="vinfo"></span>
+    <span id="vstate"></span>
+    <button id="vyes"></button>
+    <button id="vno">Not mine (N)</button>
+    <button id="vunsure">Not sure (S)</button>
+    <button id="vother"></button>
+    <button id="vundo">Undo (U)</button>
+    <button id="vnext">Next →</button>
+    <button id="vclose">Close (Esc)</button>
+  </div>
+  <div id="photobar"></div>
+</div>
+<div id="menu"></div>
+<div id="toast"></div>
+
+<script>
+const TOKEN = "__TOKEN__";
+let data = null, kid = null, marks = {}, order = [], pos = -1;
+let status = null, overview = null, view = null, pickKid = null, dirty = false;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 1600);
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Review-Token": TOKEN }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function loadReview() {
+  if (dirty) { await post("/api/rematch"); dirty = false; }
+  const r = await fetch("/api/state");
+  data = await r.json();
+  if (data.error) { $("main").innerHTML = `<p class="empty">${esc(data.error)}</p>`; return; }
+  if (!kid || !data.kids.includes(kid)) kid = data.kids[0];
+  marks = {};
+  render();
+}
+const load = loadReview;
+
+function otherKid() { return data.kids.find((k) => k !== kid) || null; }
+
+function render() {
+  $("tabs").innerHTML = data.kids.map((k) => `<button class="${k === kid ? "active" : ""}" data-kid="${esc(k)}">${esc(k)}</button>`).join("");
+  const L = data.lists[kid];
+  const p = data.params;
+  $("summary").textContent = `${L.photos} photos · ${data.labeled[kid] || 0} labeled · ${L.settled} hidden (${kid} already in that photo) · margin ≥ ${p.margin} (own feeds), ≥ ${p.margin_outside} (other)`;
+  order = [...L.new, ...L.near, ...L.unsure];
+  const other = otherKid();
+  $("vother").textContent = other ? `It's ${other} (O)` : "";
+  $("vother").style.display = other ? "" : "none";
+  $("vyes").textContent = `It's ${kid} (Y)`;
+  $("main").innerHTML = section("new", `New matches`, `weakest first — click the wrong ones`, L.new)
+                      + section("near", `Near misses`, `strongest first — click the ones that are ${esc(kid)}`, L.near)
+                      + (L.unsure.length ? section("unsure", `Not sure`, `faces you skipped — revisit any time`, L.unsure) : "");
+}
+
+function section(key, title, hint, items) {
+  const unmarked = items.filter((i) => marks[i.id] === undefined).length;
+  const bulk = !unmarked ? "" : key === "new"
+    ? `<button data-bulk="new">Confirm all unmarked as ${esc(kid)}</button>`
+    : key === "near" ? `<button data-bulk="near">Mark all unmarked as not mine</button>` : "";
+  const tiles = items.length ? items.map(tile).join("") : `<p class="empty">Nothing here.</p>`;
+  return `<section><div class="sechead"><h2>${title} (${items.length})</h2><span class="meta">${hint}</span><span class="spacer"></span>${bulk}</div><div class="grid">${tiles}</div></section>`;
+}
+
+function markClass(id) {
+  const m = marks[id];
+  if (m === undefined) return ["", ""];
+  if (m === "-") return ["no", "not mine"];
+  if (m === "?") return ["unsure", "not sure"];
+  if (m === kid) return ["yes", kid];
+  return ["other", m];
+}
+
+function tile(it) {
+  const [cls, badge] = markClass(it.id);
+  return `<div class="tile ${cls}" data-id="${it.id}" tabindex="0">
+    ${badge ? `<span class="badge">${esc(badge)}</span>` : ""}
+    <img src="/crop/${it.id}" loading="lazy" alt="face ${it.id}" data-open="${it.id}">
+    <div class="acts"><button data-act="${esc(kid)}" title="It's ${esc(kid)}">✓</button><button data-act="-" title="Not mine">✗</button></div>
+    <div class="cap"><span>${it.margin >= 0 ? "+" : ""}${it.margin.toFixed(2)}</span>${it.inside ? "" : '<span class="out">other class</span>'}<span>#${it.id}</span></div>
+  </div>`;
+}
+
+async function setMark(ids, name) {
+  try {
+    await post("/api/label", { faces: ids, name });
+    for (const id of ids) { if (name === null) delete marks[id]; else marks[id] = name; }
+    refreshTiles(ids);
+    toast(name === null ? "Label removed" : `Labeled ${ids.length} as ${name === "-" ? "not mine" : name}`);
+  } catch (e) { toast("Error: " + e.message); }
+}
+
+function refreshTiles(ids) {
+  for (const id of ids) {
+    const el = document.querySelector(`.tile[data-id="${id}"]`);
+    if (!el) continue;
+    const it = order.find((i) => i.id === id);
+    el.outerHTML = tile(it);
+  }
+  if ($("viewer").classList.contains("open")) { showState(); placeBoxes(); }
+}
+
+// --- viewer ---
+function openAt(i) {
+  pos = Math.max(0, Math.min(order.length - 1, i));
+  const it = order[pos];
+  const img = $("vimg");
+  $("boxes").innerHTML = ""; $("photobar").innerHTML = ""; photo = null;
+  img.onload = () => { placeBoxes(); drawZoom(); };
+  loadPhotoFaces(it.media);
+  img.src = `/photo/${encodeURIComponent(it.media)}`;
+  $("vinfo").textContent = `${pos + 1}/${order.length} · face #${it.id} · margin ${it.margin.toFixed(2)}${it.inside ? "" : " · other class"}`;
+  $("viewer").classList.add("open");
+  showState();
+}
+let photo = null;  // faces + photo labels of the photo in the viewer
+async function loadPhotoFaces(media) {
+  photo = await (await fetch(`/api/photo/${encodeURIComponent(media)}/faces`)).json();
+  placeBoxes(); renderPhotobar();
+}
+function placeBoxes() {
+  const it = order[pos], img = $("vimg");
+  if (!it || !img.naturalWidth || !photo || photo.media !== it.media) { $("boxes").innerHTML = ""; return; }
+  const s = img.clientWidth / img.naturalWidth;
+  $("boxes").innerHTML = photo.faces.map((f) => {
+    const [x1, y1, x2, y2] = f.bbox;
+    const lab = marks[f.id] !== undefined ? marks[f.id] : f.label;
+    const cls = f.id === it.id ? "current" : lab === "-" ? "l-no" : lab === "?" ? "l-unsure" : lab ? "l-yes" : "";
+    const tag = lab === "-" ? "not mine" : lab === "?" ? "not sure" : lab || (f.matched ? `≈ ${f.matched}` : "");
+    return `<button class="fbox ${cls}" data-fbox="${f.id}" title="face #${f.id}" style="left:${x1 * s}px;top:${y1 * s}px;width:${(x2 - x1) * s}px;height:${(y2 - y1) * s}px">${tag ? `<span>${esc(tag)}</span>` : ""}</button>`;
+  }).join("");
+}
+function renderPhotobar() {
+  if (!photo) return;
+  $("photobar").innerHTML = "Child in this photo but no face found: " + data.kids.map((k) =>
+    `<button data-plabel="${esc(k)}" class="${photo.photo_labels.includes(k) ? "on" : ""}">${esc(k)} is here</button>`).join("");
+}
+async function togglePhotoLabel(k) {
+  const present = !photo.photo_labels.includes(k);
+  try { photo = await post("/api/photo_label", { media: photo.media, name: k, present }); renderPhotobar(); toast(present ? `Photo marked: ${k} is here` : "Photo label removed"); }
+  catch (e) { toast("Error: " + e.message); }
+}
+let menuFace = null;
+function openMenu(faceId, el) {
+  menuFace = faceId;
+  const r = el.getBoundingClientRect(), m = $("menu");
+  m.innerHTML = data.kids.map((k) => `<button data-menu="${esc(k)}">${esc(k)}</button>`).join("")
+    + `<button data-menu="-">Not mine</button><button data-menu="?">Not sure</button><button data-menu="">Clear label</button>`;
+  m.style.left = `${Math.min(r.right + 6, innerWidth - 140)}px`; m.style.top = `${Math.max(8, r.top)}px`;
+  m.classList.add("open");
+}
+function closeMenu() { $("menu").classList.remove("open"); menuFace = null; }
+async function menuPick(name) {
+  const id = menuFace; closeMenu();
+  if (id === null) return;
+  await setMark([id], name === "" ? null : name);
+  const f = photo && photo.faces.find((x) => x.id === id);
+  if (f) f.label = name === "" ? null : name;
+  placeBoxes();
+}
+function drawZoom() {
+  // The face with 2.5x context around it: enough to judge a small face in a class photo.
+  const it = order[pos], img = $("vimg"), c = $("zoom"), g = c.getContext("2d");
+  const [x1, y1, x2, y2] = it.bbox;
+  const side = Math.max(x2 - x1, y2 - y1) * 2.5, cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
+  g.fillStyle = "#000"; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(img, cx - side / 2, cy - side / 2, side, side, 0, 0, c.width, c.height);
+  const k = c.width / side;
+  g.strokeStyle = "#ffd400"; g.lineWidth = 3;
+  g.strokeRect((x1 - (cx - side / 2)) * k, (y1 - (cy - side / 2)) * k, (x2 - x1) * k, (y2 - y1) * k);
+}
+window.addEventListener("resize", placeBoxes);
+function showState() {
+  const it = order[pos]; if (!it) return;
+  const m = marks[it.id];
+  const isNew = data.lists[kid].new.some((i) => i.id === it.id);
+  $("vstate").textContent = m === undefined ? (isNew ? `matched as ${kid}` : "not matched") : (m === "-" ? "✗ not mine" : m === "?" ? "? not sure" : `✓ ${m}`);
+  $("vstate").style.color = m === undefined ? "#ccc" : m === "-" ? "var(--no)" : "var(--yes)";
+}
+function closeViewer() { $("viewer").classList.remove("open"); }
+async function viewerMark(name) { const it = order[pos]; await setMark([it.id], name); if (pos < order.length - 1) openAt(pos + 1); }
+
+document.addEventListener("click", async (e) => {
+  const t = e.target;
+  if (t.dataset.kid) { kid = t.dataset.kid; render(); return; }
+  if (t.dataset.open) { openAt(order.findIndex((i) => i.id === +t.dataset.open)); return; }
+  if (t.dataset.act !== undefined) { const id = +t.closest(".tile").dataset.id; await setMark([id], t.dataset.act); return; }
+  if (t.dataset.bulk) {
+    const which = t.dataset.bulk, name = which === "new" ? kid : "-";
+    const ids = data.lists[kid][which].filter((i) => marks[i.id] === undefined).map((i) => i.id);
+    const what = which === "new" ? `as ${kid}? They become reference faces.` : `as not mine? They become examples of other children.`;
+    if (ids.length && confirm(`Label ${ids.length} unmarked faces ${what}`)) { await setMark(ids, name); render(); }
+    return;
+  }
+  const fb = t.closest("[data-fbox]");
+  if (fb) { e.stopPropagation(); openMenu(+fb.dataset.fbox, fb); return; }
+  if (t.dataset.menu !== undefined) { await menuPick(t.dataset.menu); return; }
+  if (t.dataset.plabel) { await togglePhotoLabel(t.dataset.plabel); return; }
+  if (!t.closest("#menu")) closeMenu();
+});
+$("vprev").onclick = () => openAt(pos - 1);
+$("vnext").onclick = () => openAt(pos + 1);
+$("vclose").onclick = closeViewer;
+$("vyes").onclick = () => viewerMark(kid);
+$("vno").onclick = () => viewerMark("-");
+$("vunsure").onclick = () => viewerMark("?");
+$("vother").onclick = () => otherKid() && viewerMark(otherKid());
+$("vundo").onclick = () => setMark([order[pos].id], null);
+$("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer") { closeMenu(); closeViewer(); } });
+document.addEventListener("keydown", (e) => {
+  if (!$("viewer").classList.contains("open")) return;
+  const k = e.key.toLowerCase();
+  if (k === "escape") { if ($("menu").classList.contains("open")) closeMenu(); else closeViewer(); }
+  else if (k === "arrowright") openAt(pos + 1);
+  else if (k === "arrowleft") openAt(pos - 1);
+  else if (k === "y") viewerMark(kid);
+  else if (k === "n") viewerMark("-");
+  else if (k === "s") viewerMark("?");
+  else if (k === "o" && otherKid()) viewerMark(otherKid());
+  else if (k === "u") setMark([order[pos].id], null);
+  else return;
+  e.preventDefault();
+});
+$("rematch").onclick = async () => {
+  const b = $("rematch"); b.disabled = true; b.textContent = "Matching…";
+  try { const s = await post("/api/rematch"); await load(); toast(`Matched: ${Object.entries(s.photos_matched).map(([k, v]) => `${k} ${v}`).join(", ")} photos`); }
+  catch (e) { toast("Error: " + e.message); }
+  finally { b.disabled = false; b.textContent = "Re-run matching"; }
+};
+
+// ================= app shell: views, setup, step 1, history, undo =================
+async function getJSON(url) { const r = await fetch(url); const j = await r.json(); if (j.error) throw new Error(j.error); return j; }
+
+async function show(v) {
+  view = v;
+  document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+  document.querySelectorAll(".view").forEach((el) => el.classList.toggle("on", el.id === `v-${v}`));
+  try {
+    if (v === "setup") await renderSetup();
+    else if (v === "pick") await renderPick();
+    else await loadReview();
+  } catch (e) { toast("Error: " + e.message); }
+}
+
+async function start() {
+  status = await getJSON("/api/status");
+  const named = status.children.some((c) => status.labels[c.name]);
+  if (status.scanned < status.images || !status.cluster_run) show("setup");
+  else if (!named) show("pick");
+  else show("review");
+}
+
+// ---------- setup ----------
+let scanTimer = null;
+async function renderSetup() {
+  status = await getJSON("/api/status");
+  const sc = status.scan, todo = status.images - status.scanned;
+  const pct = sc.running && sc.total ? Math.round((100 * sc.done) / sc.total) : (todo ? 0 : 100);
+  $("v-setup").innerHTML = `
+    <section><h2>1. Find faces in your photos</h2>
+      <p class="meta">${status.images} downloaded photos · ${status.scanned} scanned · ${status.faces} faces found. Runs on this computer; nothing is uploaded.</p>
+      <div class="bar"><div style="width:${pct}%"></div></div>
+      ${sc.running ? `<p class="meta">Scanning ${sc.done}/${sc.total || "…"}</p>` : todo
+        ? `<button class="primary" data-setup="scan">Scan ${todo} new photos</button>`
+        : `<p class="meta">All photos scanned.</p>`}
+      ${sc.error ? `<p class="meta" style="color:var(--no)">${esc(sc.error)}</p>` : ""}
+    </section>
+    <section><h2>2. Group similar faces</h2>
+      <p class="meta">${status.cluster_run ? `Grouped (run ${esc(status.cluster_run)}). Re-grouping after new scans is safe: your choices are kept.` : "Not grouped yet."}</p>
+      <button ${status.cluster_run ? "" : 'class="primary"'} data-setup="cluster" ${sc.running || !status.scanned ? "disabled" : ""}>${status.cluster_run ? "Re-group faces" : "Group faces"}</button>
+    </section>
+    ${status.cluster_run ? `<section><h2>Next</h2><button class="primary" data-view-go="pick">Choose your children's faces →</button></section>` : ""}`;
+  clearTimeout(scanTimer);
+  if (sc.running) scanTimer = setTimeout(() => view === "setup" && renderSetup(), 1000);
+}
+
+async function setupAction(what, btn) {
+  btn.disabled = true;
+  try {
+    if (what === "scan") await post("/api/scan");
+    else { btn.textContent = "Grouping…"; const r = await post("/api/cluster"); toast(`${r.clusters} groups of faces`); }
+  } catch (e) { toast("Error: " + e.message); }
+  renderSetup();
+}
+
+// ---------- step 1: choose clusters ----------
+let showAll = false;
+async function renderPick() {
+  overview = await getJSON("/api/clusters");
+  const kids = overview.children;
+  if (!overview.run) { $("v-pick").innerHTML = `<section><p class="empty">Group faces in Setup first.</p></section>`; return; }
+  if (!pickKid || !kids.some((k) => k.name === pickKid)) pickKid = (kids.find((k) => k.personal_photos) || kids[0]).name;
+  const k = kids.find((x) => x.name === pickKid);
+  const tabs = kids.map((x) => `<button data-pick="${esc(x.name)}" class="${x.name === pickKid ? "active" : ""}">${esc(x.name)}</button>`).join("");
+  const mine = (cl) => (cl.labels[pickKid] || 0) >= cl.size / 2;
+  const owner = (cl) => Object.entries(cl.labels).find(([p, n]) => p !== "-" && p !== "?" && n >= cl.size / 2);
+  const ranked = [...overview.clusters].sort((a, b) => (mine(b) - mine(a)) || (b.evidence[pickKid] - a.evidence[pickKid]) || (b.size - a.size));
+  const sugg = overview.suggested[pickKid];
+  const chosen = ranked.filter(mine);
+  const list = showAll ? ranked : ranked.slice(0, Math.max(12, chosen.length));
+  const noPhotos = !k.personal_photos && !ranked.some((cl) => cl.evidence[pickKid]);
+  const intro = noPhotos
+    ? `No photos of ${esc(pickKid)} were downloaded yet (nothing in their own feed or tagged). Skip for now, or pick a group by eye.`
+    : chosen.length ? `${chosen.length} group(s) chosen for ${esc(pickKid)}. Add more if ${esc(pickKid)} appears in another group too (e.g. younger photos, glasses).`
+    : sugg !== undefined ? `Suggested below: the group that appears most in ${esc(pickKid)}'s own photos. Confirm it, or pick another.`
+    : `Pick the group(s) that show ${esc(pickKid)}. Groups are sorted by how often they appear in ${esc(pickKid)}'s own photos.`;
+  $("v-pick").innerHTML = `
+    <div class="toolbar"><div class="tabs">${tabs}</div><span class="meta">${intro}</span></div>
+    <div class="cards">${list.map((cl) => card(cl, mine(cl), owner(cl), cl.id === sugg)).join("")}</div>
+    <div class="toolbar">${ranked.length > list.length ? `<button data-pickmore>Show all ${ranked.length} groups</button>` : ""}
+      <span class="spacer"></span><button class="primary" data-view-go="review">Review matches →</button></div>`;
+}
+
+function card(cl, isMine, owner, isSugg) {
+  const ev = cl.evidence[pickKid];
+  const other = owner && owner[0] !== pickKid ? owner[0] : null;
+  const action = isMine
+    ? `<button data-assign="${cl.id}" data-name="">Not ${esc(pickKid)} (undo choice)</button>`
+    : `<button class="${isSugg ? "primary" : ""}" data-assign="${cl.id}" data-name="${esc(pickKid)}">This is ${esc(pickKid)}</button>`;
+  return `<div class="card ${isMine ? "mine" : isSugg ? "suggested" : ""}">
+    <div class="row">${isSugg && !isMine ? '<span class="pill accent">Suggested</span>' : ""}${isMine ? `<span class="pill yes">${esc(pickKid)}</span>` : ""}${other ? `<span class="pill">${esc(other)}'s</span>` : ""}
+      <span class="meta">${cl.size} faces · ${cl.photos} photos · ${ev} in ${esc(pickKid)}'s own photos</span></div>
+    <div class="faces">${cl.samples.map((id) => `<img src="/crop/${id}" loading="lazy" alt="">`).join("")}</div>
+    <div class="row">${action}${cl.manual ? `<span class="meta">${cl.manual} faces labeled by hand</span>` : ""}</div>
+  </div>`;
+}
+
+async function assign(cluster, name) {
+  try {
+    const r = await post("/api/assign", { cluster, name: name || null });
+    dirty = true;
+    toast(name ? `Group ${cluster} → ${name} (${r.changed} faces)` : `Group ${cluster} unassigned`);
+    renderPick();
+  } catch (e) { toast("Error: " + e.message); }
+}
+
+// ---------- history & undo ----------
+async function renderHistory() {
+  const evs = await getJSON("/api/history");
+  $("hist").innerHTML = evs.length ? evs.map((e) => `<div class="ev ${e.reverted ? "rev" : ""}">
+      <span class="when">${esc(e.at.slice(5, 16).replace("T", " "))}</span><span>${esc(e.summary)}</span>
+      ${e.reverted ? "" : `<button data-revert="${e.id}">Revert</button>`}</div>`).join("")
+    : `<p class="empty">No decisions yet.</p>`;
+}
+async function undo(eventId) {
+  try {
+    const r = await post("/api/undo", eventId ? { event: eventId } : {});
+    if (!r.reverted) { toast("Nothing to undo"); return; }
+    toast(`Reverted: ${r.reverted.summary}`);
+    dirty = true; marks = {};
+    if ($("drawer").classList.contains("open")) renderHistory();
+    show(view);
+  } catch (e) { toast("Error: " + e.message); }
+}
+
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("button");
+  if (!t) return;
+  if (t.dataset.view) show(t.dataset.view);
+  else if (t.dataset.viewGo) show(t.dataset.viewGo);
+  else if (t.dataset.setup) setupAction(t.dataset.setup, t);
+  else if (t.dataset.pick) { pickKid = t.dataset.pick; showAll = false; renderPick(); }
+  else if (t.dataset.pickmore !== undefined) { showAll = true; renderPick(); }
+  else if (t.dataset.assign) assign(+t.dataset.assign, t.dataset.name);
+  else if (t.dataset.revert) undo(+t.dataset.revert);
+});
+$("undo").onclick = () => undo();
+$("histbtn").onclick = () => { $("drawer").classList.add("open"); renderHistory(); };
+$("histclose").onclick = () => $("drawer").classList.remove("open");
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !$("viewer").classList.contains("open")) { e.preventDefault(); undo(); }
+});
+start();
+</script>
+</body>
+</html>

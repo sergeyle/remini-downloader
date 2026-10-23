@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import html
+import json
 import logging
 import sqlite3
 from collections import Counter, defaultdict
@@ -56,6 +57,20 @@ CREATE TABLE IF NOT EXISTS labels (
     person     TEXT NOT NULL,           -- a child's name, or '-' for "none of my children"
     source     TEXT NOT NULL,           -- manual | cluster:<run>:<n>
     labeled_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (       -- every labeling decision, for undo/history
+    id       INTEGER PRIMARY KEY,
+    at       TEXT NOT NULL,
+    kind     TEXT NOT NULL,             -- faces | photo | cluster
+    summary  TEXT NOT NULL,
+    before   TEXT NOT NULL,             -- JSON: state to restore on revert
+    reverted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS photo_labels (
+    media_id   TEXT NOT NULL,
+    person     TEXT NOT NULL,           -- a child shown in the photo even though no face says so
+    labeled_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, person)
 );
 CREATE TABLE IF NOT EXISTS matches (
     run     TEXT NOT NULL,
@@ -210,7 +225,7 @@ def cluster(config: Config, params: ClusterParams) -> tuple[str, dict]:
         min_samples=params.min_samples,
         metric="euclidean",
     ).fit(X)
-    run = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     db.executemany(
         "INSERT INTO clusters VALUES (?, ?, ?, ?)",
         [
@@ -281,6 +296,55 @@ Hover a face for its file. Clusters are sorted by size; best-matching faces firs
 
 
 NOT_MINE = "-"
+NOT_SURE = "?"  # reviewed but undecided: hidden from review lists, not used as a reference
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+
+
+def _face_state(db: sqlite3.Connection, face_ids: list[int]) -> dict[int, list | None]:
+    """face id -> [person, source], or None if unlabeled."""
+    state: dict[int, list | None] = {f: None for f in face_ids}
+    ids = list(state)
+    for start in range(0, len(ids), 500):  # stay under SQLite's variable limit
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        sql = f"SELECT face_id, person, source FROM labels WHERE face_id IN ({marks})"
+        for fid, person, source in db.execute(sql, chunk):
+            state[fid] = [person, source]
+    return state
+
+
+def _log(db: sqlite3.Connection, kind: str, summary: str, before) -> None:
+    db.execute(
+        "INSERT INTO events (at, kind, summary, before) VALUES (?, ?, ?, ?)",
+        (_now(), kind, summary, json.dumps(before)),
+    )
+
+
+def _set_labels(db, rows: list[tuple[int, str]], person: str | None) -> list[int]:
+    """Apply (face, source) labels, or remove them when person is None. Cluster-sourced writes
+    never overwrite manual labels. Returns the faces that changed."""
+    current = _face_state(db, [f for f, _ in rows])
+    changed = []
+    for face_id, source in rows:
+        cur = current.get(face_id)
+        if source != "manual" and cur and cur[1] == "manual":
+            continue
+        if person is None:
+            if cur is None:
+                continue
+            db.execute("DELETE FROM labels WHERE face_id=?", (face_id,))
+        else:
+            if cur == [person, source]:
+                continue
+            db.execute(
+                "INSERT OR REPLACE INTO labels VALUES (?, ?, ?, ?)",
+                (face_id, person, source, _now()),
+            )
+        changed.append(face_id)
+    return changed
 
 
 def label(
@@ -291,9 +355,9 @@ def label(
     run: str | None = None,
     cluster: int | None = None,
 ) -> int:
-    """Label faces (by id, or a whole cluster of a run). Manual labels beat cluster labels."""
+    """Label faces (by id, or a whole cluster of a run). Manual labels beat cluster labels.
+    Every call is logged and can be reverted."""
     db = _connect_uri(config)
-    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     rows: list[tuple[int, str]] = [(f, "manual") for f in faces]
     if cluster is not None:
         run = run or latest_run(db)
@@ -303,21 +367,361 @@ def label(
         if not members:
             raise ValueError(f"run {run} has no cluster {cluster}")
         rows += [(m[0], f"cluster:{run}:{cluster}") for m in members]
-    n = 0
-    for face_id, source in rows:
-        if source != "manual":
-            existing = db.execute(
-                "SELECT source FROM labels WHERE face_id=?", (face_id,)
-            ).fetchone()
-            if existing and existing[0] == "manual":
-                continue
-        db.execute(
-            "INSERT OR REPLACE INTO labels VALUES (?, ?, ?, ?)", (face_id, person, source, now)
+    before = _face_state(db, [f for f, _ in rows])
+    changed = _set_labels(db, rows, person)
+    if changed:
+        what = f"cluster {cluster}" if cluster is not None else f"{len(changed)} face(s)"
+        _log(
+            db,
+            "cluster" if cluster is not None else "faces",
+            f"{what} → {_display(person)}",
+            {str(f): before[f] for f in changed},
         )
-        n += 1
     db.commit()
     db.close()
-    return n
+    return len(changed)
+
+
+def unlabel(config: Config, faces: list[int]) -> int:
+    db = _connect_uri(config)
+    before = _face_state(db, faces)
+    changed = _set_labels(db, [(f, "manual") for f in faces], None)
+    if changed:
+        _log(
+            db,
+            "faces",
+            f"cleared {len(changed)} face label(s)",
+            {str(f): before[f] for f in changed},
+        )
+    db.commit()
+    db.close()
+    return len(changed)
+
+
+def unassign_cluster(config: Config, cluster: int, run: str | None = None) -> int:
+    """Undo a cluster assignment: remove the cluster-sourced labels of its faces (any run).
+    Faces labeled by hand keep their labels."""
+    db = _connect_uri(config)
+    run = run or latest_run(db)
+    faces_ = [
+        r[0]
+        for r in db.execute(
+            "SELECT face_id FROM clusters WHERE run=? AND cluster=?", (run, cluster)
+        )
+    ]
+    before = _face_state(db, faces_)
+    targets = [f for f in faces_ if before[f] and before[f][1].startswith("cluster:")]
+    for f in targets:
+        db.execute("DELETE FROM labels WHERE face_id=?", (f,))
+    if targets:
+        _log(db, "cluster", f"cluster {cluster} unassigned", {str(f): before[f] for f in targets})
+    db.commit()
+    db.close()
+    return len(targets)
+
+
+def _display(person: str | None) -> str:
+    return {NOT_MINE: "not mine", NOT_SURE: "not sure", None: "cleared"}.get(person, person)
+
+
+def history(config: Config, limit: int = 200) -> list[dict]:
+    db = _connect_uri(config)
+    rows = db.execute(
+        "SELECT id, at, kind, summary, reverted FROM events ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    db.close()
+    return [dict(r) | {"reverted": bool(r["reverted"])} for r in rows]
+
+
+def revert(config: Config, event_id: int | None = None) -> dict | None:
+    """Restore the state before an event (default: the latest one not reverted yet)."""
+    db = _connect_uri(config)
+    sql = "SELECT * FROM events WHERE reverted = 0"
+    row = (
+        db.execute(sql + " AND id = ?", (event_id,))
+        if event_id is not None
+        else db.execute(sql + " ORDER BY id DESC LIMIT 1")
+    ).fetchone()
+    if row is None:
+        db.close()
+        return None
+    before = json.loads(row["before"])
+    if row["kind"] == "photo":
+        media_id, person, present = before["media"], before["person"], before["present"]
+        if present:
+            db.execute(
+                "INSERT OR REPLACE INTO photo_labels VALUES (?, ?, ?)", (media_id, person, _now())
+            )
+        else:
+            db.execute("DELETE FROM photo_labels WHERE media_id=? AND person=?", (media_id, person))
+    else:
+        for fid, state in before.items():
+            if state is None:
+                db.execute("DELETE FROM labels WHERE face_id=?", (int(fid),))
+            else:
+                db.execute(
+                    "INSERT OR REPLACE INTO labels VALUES (?, ?, ?, ?)",
+                    (int(fid), state[0], state[1], _now()),
+                )
+    db.execute("UPDATE events SET reverted = 1 WHERE id = ?", (row["id"],))
+    db.commit()
+    db.close()
+    return {"id": row["id"], "summary": row["summary"]}
+
+
+def photo_faces(config: Config, media_id: str) -> dict:
+    """Every detected face in one photo with its label and latest match, for the viewer."""
+    db = _connect_uri(config)
+    run = latest_match_run(db)
+    faces_ = [
+        {
+            "id": r["id"],
+            "bbox": [round(v) for v in (r["x1"], r["y1"], r["x2"], r["y2"])],
+            "label": r["label"],
+            "matched": r["person"],
+            "best": r["best"],
+            "margin": None if r["score"] is None else round(r["score"] - r["second"], 3),
+        }
+        for r in db.execute(
+            """SELECT f.id, f.x1, f.y1, f.x2, f.y2, l.person AS label, m.person, m.best, m.score,
+                      m.second
+               FROM faces f LEFT JOIN labels l ON l.face_id = f.id
+               LEFT JOIN matches m ON m.face_id = f.id AND m.run = ?
+               WHERE f.media_id = ? AND f.model = ? ORDER BY f.x1""",
+            (run, media_id, MODEL),
+        )
+    ]
+    people = [
+        p
+        for (p,) in db.execute(
+            "SELECT person FROM photo_labels WHERE media_id = ? ORDER BY person", (media_id,)
+        )
+    ]
+    db.close()
+    return {"media": media_id, "faces": faces_, "photo_labels": people}
+
+
+def set_photo_label(config: Config, media_id: str, person: str, present: bool) -> None:
+    db = _connect_uri(config)
+    was = (
+        db.execute(
+            "SELECT 1 FROM photo_labels WHERE media_id=? AND person=?", (media_id, person)
+        ).fetchone()
+        is not None
+    )
+    if was != present:
+        _log(
+            db,
+            "photo",
+            f"photo: {person} {'is here' if present else 'removed'}",
+            {"media": media_id, "person": person, "present": was},
+        )
+    if present:
+        db.execute(
+            "INSERT OR REPLACE INTO photo_labels VALUES (?, ?, ?)",
+            (media_id, person, dt.datetime.now(dt.UTC).isoformat(timespec="seconds")),
+        )
+    else:
+        db.execute("DELETE FROM photo_labels WHERE media_id=? AND person=?", (media_id, person))
+    db.commit()
+    db.close()
+
+
+def children(config: Config, db: sqlite3.Connection) -> list[dict]:
+    """The parent's children (from the synced personal feeds), with their canonical names."""
+    photos = dict(
+        db.execute(
+            """SELECT fd.entity_id, count(DISTINCT m.media_id) FROM dl.feeds fd
+           LEFT JOIN dl.post_feeds pf ON pf.feed_key = fd.key
+           LEFT JOIN dl.media m ON m.post_id = pf.post_id AND m.status = 'downloaded'
+           WHERE fd.kind = 'child' GROUP BY 1"""
+        ).fetchall()
+    )
+    return [
+        {
+            "id": cid,
+            "name": config.child_names.get(cid, name),
+            "personal_photos": photos.get(cid, 0),
+        }
+        for cid, name in db.execute(
+            "SELECT entity_id, name FROM dl.feeds WHERE kind='child' ORDER BY entity_id"
+        )
+    ]
+
+
+def status(config: Config) -> dict:
+    db = _connect_uri(config)
+    images = db.execute(
+        "SELECT count(*) FROM dl.media WHERE status='downloaded' AND type='image'"
+    ).fetchone()[0]
+    out = {
+        "images": images,
+        "scanned": db.execute("SELECT count(*) FROM scans WHERE model=?", (MODEL,)).fetchone()[0],
+        "faces": db.execute("SELECT count(*) FROM faces").fetchone()[0],
+        "cluster_run": db.execute("SELECT max(run) FROM clusters").fetchone()[0],
+        "match_run": latest_match_run(db),
+        "labels": dict(db.execute("SELECT person, count(*) FROM labels GROUP BY 1").fetchall()),
+        "children": children(config, db),
+    }
+    db.close()
+    return out
+
+
+SUGGEST_MIN = 3  # faces in a child's own photos needed to suggest a cluster
+SUGGEST_RATIO = 2.0  # ...and this many times the runner-up
+
+
+def cluster_overview(config: Config, samples: int = 12) -> dict:
+    """Clusters for step 1, with per-child evidence and suggestions.
+
+    Evidence for child C = faces of the cluster that appear in C's personal feed or in posts
+    where a teacher tagged C. Personal photos also show friends, so a cluster is suggested only
+    if it clearly beats the runner-up.
+    """
+    db = _connect_uri(config)
+    run = db.execute("SELECT max(run) FROM clusters").fetchone()[0]
+    kids = children(config, db)
+    if run is None:
+        db.close()
+        return {"run": None, "children": kids, "clusters": [], "suggested": {}}
+    own: dict[int, set[str]] = defaultdict(set)  # child id -> media in personal feed / tagged
+    for media_id, child_ids in db.execute(
+        """SELECT m.media_id, fd.child_ids FROM dl.media m
+           JOIN dl.post_feeds pf ON pf.post_id = m.post_id JOIN dl.feeds fd ON fd.key = pf.feed_key
+           WHERE fd.kind = 'child'"""
+    ):
+        for cid in json.loads(child_ids):
+            own[cid].add(media_id)
+    for media_id, cid in db.execute(
+        """SELECT m.media_id, pe.entity_id FROM dl.media m
+           JOIN dl.post_entities pe ON pe.post_id = m.post_id WHERE pe.entity_type = 'child'"""
+    ):
+        own[cid].add(media_id)
+
+    members: dict[int, list] = defaultdict(list)
+    for r in db.execute(
+        """SELECT c.cluster, c.prob, f.id, f.media_id, l.person, l.source
+           FROM clusters c JOIN faces f ON f.id = c.face_id
+           LEFT JOIN labels l ON l.face_id = f.id
+           WHERE c.run = ? AND c.cluster >= 0""",
+        (run,),
+    ):
+        members[r["cluster"]].append(r)
+    db.close()
+
+    clusters = []
+    for c, rows in members.items():
+        rows.sort(key=lambda r: -r["prob"])
+        labels = Counter(r["person"] for r in rows if r["person"])
+        clusters.append(
+            {
+                "id": c,
+                "size": len(rows),
+                "photos": len({r["media_id"] for r in rows}),
+                "samples": [r["id"] for r in rows[:samples]],
+                "evidence": {
+                    k["name"]: sum(r["media_id"] in own[k["id"]] for r in rows) for k in kids
+                },
+                "labels": dict(labels),
+                "manual": sum(r["source"] == "manual" for r in rows),
+            }
+        )
+    suggested = {}
+    for k in kids:
+        name = k["name"]
+        if any(cl["labels"].get(name) for cl in clusters):
+            continue  # the parent has already chosen for this child
+        ranked = sorted(clusters, key=lambda cl: -cl["evidence"][name])
+        if not ranked:
+            continue
+        top = ranked[0]["evidence"][name]
+        runner = ranked[1]["evidence"][name] if len(ranked) > 1 else 0
+        free = not any(v > ranked[0]["size"] / 2 for v in ranked[0]["labels"].values())
+        if top >= SUGGEST_MIN and top >= SUGGEST_RATIO * runner and free:
+            suggested[name] = ranked[0]["id"]
+    return {"run": run, "children": kids, "clusters": clusters, "suggested": suggested}
+
+
+def latest_match_run(db: sqlite3.Connection) -> str | None:
+    return db.execute("SELECT max(run) FROM matches").fetchone()[0]
+
+
+def review_data(config: Config, params: MatchParams, near_band: float = 0.08) -> dict:
+    """Everything the review UI shows, for the latest match run."""
+    db = _connect_uri(config)
+    run = latest_match_run(db)
+    if run is None:
+        db.close()
+        raise ValueError("no match run yet; run `faces match`")
+    rows = db.execute(
+        """SELECT mt.face_id, mt.person, mt.best, mt.score, mt.second, mt.in_class,
+                  l.person AS label, f.media_id, f.x1, f.y1, f.x2, f.y2, md.local_path
+           FROM matches mt JOIN faces f ON f.id = mt.face_id
+           LEFT JOIN labels l ON l.face_id = mt.face_id
+           LEFT JOIN dl.media md ON md.media_id = f.media_id
+           WHERE mt.run = ?""",
+        (run,),
+    ).fetchall()
+    kids = sorted({r["best"] for r in rows if r["best"] != NOT_MINE})
+    out = {k: {"new": [], "near": [], "unsure": [], "photos": set(), "settled": 0} for k in kids}
+    # Who is already accounted for in each photo, and by which face (None = photo-level mark).
+    # A child counts once per photo, so other faces there can't change the outcome for them.
+    present: dict[tuple[str, str], int | None] = {}
+    for r in rows:
+        who = r["label"] if r["label"] not in (None, NOT_MINE, NOT_SURE) else r["person"]
+        if who:
+            present.setdefault((r["media_id"], who), r["face_id"])
+    for media_id, person in db.execute("SELECT media_id, person FROM photo_labels"):
+        present[(media_id, person)] = None
+    for r in rows:
+        if r["person"] in out:
+            out[r["person"]]["photos"].add(r["media_id"])
+        if r["best"] not in out or (r["label"] is not None and r["label"] != NOT_SURE):
+            continue
+        holder = present.get((r["media_id"], r["best"]), r["face_id"])
+        if holder != r["face_id"]:
+            out[r["best"]]["settled"] += 1
+            continue
+        margin = r["score"] - r["second"]
+        needed = params.margin if r["in_class"] else params.margin_outside
+        item = {
+            "id": r["face_id"],
+            "kid": r["best"],
+            "margin": round(margin, 3),
+            "score": round(r["score"], 3),
+            "inside": bool(r["in_class"]),
+            "slack": round(margin - needed, 3),
+            "media": r["media_id"],
+            "path": r["local_path"],
+            "bbox": [round(v) for v in (r["x1"], r["y1"], r["x2"], r["y2"])],
+        }
+        if r["label"] == NOT_SURE:
+            out[r["best"]]["unsure"].append(item)
+        elif r["person"] == r["best"]:
+            out[r["best"]]["new"].append(item)
+        elif r["score"] >= params.floor and margin >= needed - near_band:
+            out[r["best"]]["near"].append(item)
+    labeled = Counter(p for (p,) in db.execute("SELECT person FROM labels"))
+    for (media_id, person), _face in present.items():
+        if person in out:
+            out[person]["photos"].add(media_id)
+    db.close()
+    for k in kids:
+        out[k]["new"].sort(key=lambda i: i["slack"])
+        out[k]["near"].sort(key=lambda i: -i["slack"])
+        out[k]["unsure"].sort(key=lambda i: -i["slack"])
+        out[k]["photos"] = len(out[k]["photos"])
+    return {
+        "run": run,
+        "kids": kids,
+        "lists": out,
+        "labeled": dict(labeled),
+        "params": {
+            "floor": params.floor,
+            "margin": params.margin,
+            "margin_outside": params.margin_outside,
+        },
+    }
 
 
 def latest_run(db: sqlite3.Connection) -> str:
@@ -329,119 +733,236 @@ def latest_run(db: sqlite3.Connection) -> str:
 
 @dataclass
 class MatchParams:
-    k: int = 5  # neighbours averaged per person
-    threshold: float | None = None  # None = use the calibrated suggestion
-    margin: float = 0.05  # best must beat the runner-up by this much
+    k: int = 5  # neighbours averaged per reference group
+    floor: float = 0.30  # minimum similarity to the child at all
+    margin: float = -0.02  # in the child's own feeds: must beat the best competitor by this
+    margin_outside: float = 0.10  # in other feeds (other classrooms) the bar is higher
+    suspicious: float = 0.45  # unlabeled cluster this close to a child: flag it, don't use it
+    cross_child: float = 0.15  # two children in one photo: drop the weaker if this far behind
+    # Faces sharing a photo with a labeled child are not that child (one face per photo), and
+    # are taken as "not mine" unless they look a lot like another of the children.
+    implicit_negatives: bool = True
+    implicit_guard: float = 0.45
     min_score: float = 0.6
     min_face: int = 32  # matching is more forgiving than clustering
 
 
-def _knn_scores(X: np.ndarray, ref: np.ndarray, k: int, exclude_self: np.ndarray | None):
-    """Mean of the top-k cosine similarities of each row of X to `ref`."""
-    sims = X @ ref.T
-    if exclude_self is not None:  # leave-one-out for faces that are themselves references
-        sims[exclude_self[:, 0], exclude_self[:, 1]] = -1.0
-    k = min(k, ref.shape[0] - (1 if exclude_self is not None else 0))
-    top = np.sort(sims, axis=1)[:, -k:]
-    return top.mean(axis=1)
+def _knn_loo(X: np.ndarray, ref_rows: np.ndarray, k: int) -> np.ndarray:
+    """Mean of the top-k cosine similarities of every row of X to the rows `ref_rows`,
+    never counting a face's similarity to itself (leave-one-out for reference faces)."""
+    sims = X @ X[ref_rows].T
+    sims[ref_rows, np.arange(len(ref_rows))] = -1.0
+    kk = max(1, min(k, len(ref_rows) - 1))
+    return np.partition(sims, -kk, axis=1)[:, -kk:].mean(axis=1)
 
 
 def match(config: Config, params: MatchParams) -> tuple[str, dict]:
+    """Score every face for each labeled child against everyone it could be confused with.
+
+    score  = kNN similarity to the child's labeled faces
+    second = best competitor: another child, faces labeled "not mine", or any classmate
+             cluster from the latest clustering run (clusters without labeled faces)
+    A face is the child if score >= floor and score - second >= margin, where the margin is
+    higher outside the child's own feeds (personal feed + the classrooms Remini lists for
+    the child, refreshed by every sync). Human labels always win; a child is matched at most
+    once per photo.
+    """
     db = _connect_uri(config)
+    _ensure_match_columns(db)
     faces = db.execute(
-        """SELECT id, embedding FROM faces
+        """SELECT id, media_id, embedding FROM faces
            WHERE model = ? AND det_score >= ? AND min(x2 - x1, y2 - y1) >= ?""",
         (MODEL, params.min_score, params.min_face),
     ).fetchall()
     ids = np.array([f["id"] for f in faces])
+    media = [f["media_id"] for f in faces]
     X = np.stack([np.frombuffer(f["embedding"], dtype=np.float32) for f in faces])
-    index = {fid: i for i, fid in enumerate(ids)}
-    labels = db.execute("SELECT face_id, person FROM labels").fetchall()
-    people: dict[str, list[int]] = defaultdict(list)
-    for lab in labels:
-        if lab["face_id"] in index:
-            people[lab["person"]].append(index[lab["face_id"]])
-    kids = sorted(p for p in people if p != NOT_MINE)
+    index = {int(fid): i for i, fid in enumerate(ids)}
+
+    labels = {
+        r["face_id"]: r["person"]
+        for r in db.execute("SELECT face_id, person FROM labels WHERE person != ?", (NOT_SURE,))
+    }
+    groups: dict[str, list[int]] = defaultdict(list)
+    for fid, person in labels.items():
+        if fid in index:
+            groups[person].append(index[fid])
+    kids = sorted(p for p in groups if p != NOT_MINE)
     if not kids:
         raise ValueError("no labeled faces; use `faces label` first")
+    kid_rows = {k: np.array(groups[k]) for k in kids}
+    S = np.stack([_knn_loo(X, kid_rows[k], params.k) for k in kids], axis=1)  # (faces, kids)
 
-    names = kids + ([NOT_MINE] if people.get(NOT_MINE) else [])
-    scores = np.zeros((len(X), len(names)), dtype=np.float32)
-    for j, name in enumerate(names):
-        ref_rows = np.array(people[name])
-        # positions (i, column-in-ref) where face i *is* reference r: excluded from its own score
-        self_pos = np.array([(i, r) for r, i in enumerate(ref_rows)])
-        scores[:, j] = _knn_scores(X, X[ref_rows], params.k, self_pos)
-
-    # Calibration: labeled faces vs everything clustered but unlabeled (mostly classmates).
+    # Competitors: "not mine" faces and classmate clusters. A cluster that looks like one of
+    # the children is flagged instead (it may be an unlabeled part of that child).
     run = latest_run(db)
-    clustered = {
-        r[0]
-        for r in db.execute("SELECT face_id FROM clusters WHERE run=? AND cluster >= 0", (run,))
-    }
-    labeled = {lab["face_id"] for lab in labels}
-    others = np.array([index[f] for f in clustered - labeled if f in index])
-    calib = {}
-    for j, name in enumerate(kids):
-        own = scores[np.array(people[name]), j]
-        foreign = scores[others, j] if len(others) else np.array([0.0])
-        calib[name] = {
-            "own_p05": float(np.percentile(own, 5)),
-            "own_median": float(np.median(own)),
-            "others_p99": float(np.percentile(foreign, 99)),
-            "others_max": float(foreign.max()),
-        }
-    # Just above what unlabeled classmates reach, but never above most of the kid's own faces.
-    # Reviewed: this came out ~0.04 too permissive (0.37 vs 0.41), hence the configured default.
-    suggested = max(c["others_p99"] for c in calib.values()) + 0.02
-    suggested = min(suggested, min(c["own_p05"] for c in calib.values()))
-    threshold = suggested if params.threshold is None else params.threshold
-
-    order = np.argsort(-scores, axis=1)
-    best_j, second_j = order[:, 0], order[:, 1] if len(names) > 1 else order[:, 0]
-    best = scores[np.arange(len(X)), best_j]
-    second = scores[np.arange(len(X)), second_j] if len(names) > 1 else np.zeros(len(X))
-    run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out, counts = [], Counter()
-    label_of = {lab["face_id"]: lab["person"] for lab in labels}
-    for i, fid in enumerate(ids):
-        name = names[best_j[i]]
-        if int(fid) in label_of:  # a human label is ground truth, whatever the score
-            person = label_of[int(fid)]
-            person = None if person == NOT_MINE else person
+    members: dict[int, list[int]] = defaultdict(list)
+    for fid, c in db.execute(
+        "SELECT face_id, cluster FROM clusters WHERE run=? AND cluster>=0", (run,)
+    ):
+        if fid in index:
+            members[c].append(index[fid])
+    competitors, flagged = [], []
+    # A cluster competes with its faces minus those labeled as one of the children ("not mine"
+    # labels inside it only confirm it's a classmate). Too little left: it was the child's own.
+    child_labeled = {index[f] for f, p in labels.items() if p in kids and f in index}
+    not_mine = {index[f] for f, p in labels.items() if p == NOT_MINE and f in index}
+    for c, rows in members.items():
+        rows = [r for r in rows if r not in child_labeled]
+        if len(rows) < max(3, params.k):
+            continue
+        confirmed_other = len(not_mine & set(rows)) >= 2  # a human said these aren't mine
+        rows = np.array(rows)
+        closeness = {k: float(np.median(S[rows, j])) for j, k in enumerate(kids)}
+        kid, value = max(closeness.items(), key=lambda kv: kv[1])
+        if value >= params.suspicious and not confirmed_other:
+            flagged.append(
+                {"cluster": c, "looks_like": kid, "median": round(value, 3), "faces": len(rows)}
+            )
         else:
-            ok = name != NOT_MINE and best[i] >= threshold and best[i] - second[i] >= params.margin
-            person = name if ok else None
-        out.append((run_id, int(fid), person, name, float(best[i]), float(second[i])))
-        if person:
-            counts[person] += 1
-    db.executemany("INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?)", out)
+            competitors.append(rows)
+    if groups.get(NOT_MINE):
+        competitors.append(np.array(groups[NOT_MINE]))
+    implicit = (
+        _implicit_negatives(labels, index, media, kids, S, params)
+        if params.implicit_negatives
+        else []
+    )
+    if implicit:
+        competitors.append(np.array(implicit))
+    impostor = (
+        np.max(np.stack([_knn_loo(X, rows, params.k) for rows in competitors], axis=1), axis=1)
+        if competitors
+        else np.full(len(X), -1.0)
+    )
+
+    # Which children belong to the feeds each photo appears in.
+    child_id = {name: cid for cid, name in config.child_names.items()}
+    feeds_of: dict[str, set[int]] = defaultdict(set)
+    for media_id, child_ids in db.execute(
+        """SELECT m.media_id, fd.child_ids FROM dl.media m
+           JOIN dl.post_feeds pf ON pf.post_id = m.post_id
+           JOIN dl.feeds fd ON fd.key = pf.feed_key"""
+    ):
+        feeds_of[media_id].update(json.loads(child_ids))
+
+    run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    decisions = []  # (face_idx, person, best_kid, score, second, in_class)
+    for i in range(len(X)):
+        best = None
+        for j, kid in enumerate(kids):
+            others = [S[i, o] for o in range(len(kids)) if o != j]
+            second = max([impostor[i], *others])
+            cid = child_id.get(kid)
+            inside = cid is None or cid in feeds_of.get(media[i], set())
+            needed = params.margin if inside else params.margin_outside
+            cand = (S[i, j] - second, kid, float(S[i, j]), float(second), inside, needed)
+            if best is None or cand[0] > best[0]:
+                best = cand
+        margin, kid, score, second, inside, needed = best
+        ok = score >= params.floor and margin >= needed
+        decisions.append([i, kid if ok else None, kid, score, second, inside])
+
+    # Human labels are ground truth; then at most one face per child per photo.
+    for d in decisions:
+        fid = int(ids[d[0]])
+        if fid in labels:
+            d[1] = None if labels[fid] == NOT_MINE else labels[fid]
+    best_in_photo: dict[tuple[str, str], list] = {}
+    for d in decisions:
+        if d[1] is None:
+            continue
+        key = (media[d[0]], d[1])
+        cur = best_in_photo.get(key)
+        rank = (int(ids[d[0]]) in labels, d[3] - d[4])
+        if cur is None or rank > (int(ids[cur[0]]) in labels, cur[3] - cur[4]):
+            if cur is not None:
+                cur[1] = None
+            best_in_photo[key] = d
+        else:
+            d[1] = None
+
+    # Two different children in one photo is rare (different classrooms): if both are matched
+    # by face and one is far weaker, keep only the stronger. Human labels are never dropped.
+    by_photo: dict[str, list] = defaultdict(list)
+    for (m, _kid), d in best_in_photo.items():
+        if d[1] is not None:
+            by_photo[m].append(d)
+    for ds in by_photo.values():
+        if len(ds) < 2:
+            continue
+        top = max(d[3] - d[4] for d in ds)
+        for d in ds:
+            if int(ids[d[0]]) not in labels and (d[3] - d[4]) < top - params.cross_child:
+                d[1] = None
+
+    db.executemany(
+        "INSERT INTO matches (run, face_id, person, best, score, second, in_class) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(run_id, int(ids[i]), p, b, sc, se, int(ins)) for i, p, b, sc, se, ins in decisions],
+    )
     db.commit()
-    photos = {
-        r[0]: r[1]
-        for r in db.execute(
-            """SELECT m.person, count(DISTINCT f.media_id) FROM matches m
-               JOIN faces f ON f.id = m.face_id WHERE m.run=? AND m.person IS NOT NULL
-               GROUP BY 1""",
-            (run_id,),
-        )
-    }
+    counts = Counter(d[1] for d in decisions if d[1])
+    photos = {k: len({media[d[0]] for d in decisions if d[1] == k}) for k in kids}
+    own = {}
+    for j, kid in enumerate(kids):
+        rows = kid_rows[kid]
+        others = np.max(np.delete(S[rows], j, axis=1), axis=1) if len(kids) > 1 else -1.0
+        m = S[rows, j] - np.maximum(impostor[rows], others)
+        own[kid] = {
+            "labeled_margin_p05": round(float(np.percentile(m, 5)), 3),
+            "labeled_margin_median": round(float(np.median(m)), 3),
+        }
     db.close()
     return run_id, {
-        "threshold": round(threshold, 3),
-        "calibrated_suggestion": round(suggested, 3),
-        "calibration": {k: {m: round(v, 3) for m, v in c.items()} for k, c in calib.items()},
+        "params": {
+            "floor": params.floor,
+            "margin": params.margin,
+            "margin_outside": params.margin_outside,
+        },
+        "competitor_groups": len(competitors),
+        "implicit_negatives": len(implicit),
+        "flagged_clusters": flagged,
+        "labeled": {p: len(v) for p, v in groups.items()},
+        "labeled_faces": own,
         "faces_matched": dict(counts),
         "photos_matched": photos,
-        "labeled": {p: len(v) for p, v in people.items()},
     }
 
 
-def match_report(config: Config, run: str, out_path: Path, threshold: float) -> Path:
-    """Per child: new matches (weakest first) and near misses, with face ids for corrections."""
+def _implicit_negatives(labels, index, media, kids, S, params) -> list[int]:
+    """Rows of unlabeled faces in photos where a child's face is labeled: not that child, and
+    "not mine" unless their score for any other child reaches implicit_guard."""
+    in_photo: dict[str, set[str]] = defaultdict(set)
+    for fid, person in labels.items():
+        if person in kids and fid in index:
+            in_photo[media[index[fid]]].add(person)
+    labeled_rows = {index[f] for f in labels if f in index}
+    out = []
+    for i, m in enumerate(media):
+        present = in_photo.get(m)
+        if not present or i in labeled_rows:
+            continue
+        others = [j for j, k in enumerate(kids) if k not in present]
+        if all(S[i, j] < params.implicit_guard for j in others):
+            out.append(i)
+    return out
+
+
+def _ensure_match_columns(db: sqlite3.Connection) -> None:
+    cols = {r[1] for r in db.execute("PRAGMA table_info(matches)")}
+    if "in_class" not in cols:
+        db.execute("ALTER TABLE matches ADD COLUMN in_class INTEGER")
+
+
+def match_report(
+    config: Config, run: str, out_path: Path, params: MatchParams, flagged: list[dict] = ()
+) -> Path:
+    """Per child: new matches (weakest first), near misses, and clusters that look like them."""
     db = _connect_uri(config)
     rows = db.execute(
-        """SELECT mt.*, f.crop_path, f.media_id, l.person AS labeled, md.local_path
+        """SELECT mt.*, mt.score - mt.second AS margin, f.crop_path, f.media_id,
+                  l.person AS labeled, md.local_path
            FROM matches mt JOIN faces f ON f.id = mt.face_id
            LEFT JOIN labels l ON l.face_id = mt.face_id
            JOIN dl.media md ON md.media_id = f.media_id
@@ -452,17 +973,20 @@ def match_report(config: Config, run: str, out_path: Path, threshold: float) -> 
     def thumb(r) -> str:
         data = (faces_dir(config) / r["crop_path"]).read_bytes()
         src = "data:image/jpeg;base64," + base64.b64encode(data).decode()
-        title = html.escape(f"{r['local_path']}")
+        where = "" if r["in_class"] else " · out"
         return (
-            f'<figure><img src="{src}" title="{title}" loading="lazy">'
-            f"<figcaption>#{r['face_id']} · {r['score']:.2f}</figcaption></figure>"
+            f'<figure><img src="{src}" title="{html.escape(r["local_path"])}" loading="lazy">'
+            f"<figcaption>#{r['face_id']} · {r['margin']:+.2f}{where}</figcaption></figure>"
         )
 
+    def needed(r) -> float:
+        return params.margin if r["in_class"] else params.margin_outside
+
     body = ""
-    for person in sorted({r["best"] for r in rows} - {NOT_MINE}):
+    for person in sorted({r["best"] for r in rows}):
         new = sorted(
             (r for r in rows if r["person"] == person and r["labeled"] is None),
-            key=lambda r: r["score"],
+            key=lambda r: r["margin"] - needed(r),
         )
         near = sorted(
             (
@@ -470,27 +994,49 @@ def match_report(config: Config, run: str, out_path: Path, threshold: float) -> 
                 for r in rows
                 if r["person"] is None
                 and r["best"] == person
-                and r["score"] >= threshold - 0.08
                 and r["labeled"] is None
+                and r["score"] >= params.floor
+                and r["margin"] >= needed(r) - 0.08
             ),
-            key=lambda r: -r["score"],
+            key=lambda r: needed(r) - r["margin"],
         )
         labeled = sum(r["labeled"] == person for r in rows)
         photos = len({r["media_id"] for r in rows if r["person"] == person})
+        look = [f for f in flagged if f["looks_like"] == person]
+        look_html = ""
+        if look:
+            look_html = "<h3>Unlabeled clusters that look like " + html.escape(person) + "</h3>"
+            for f in look:
+                faces_in = db.execute(
+                    """SELECT f.id AS face_id, f.crop_path, md.local_path, 1 AS in_class,
+                              c.prob AS margin
+                       FROM clusters c JOIN faces f ON f.id = c.face_id
+                       JOIN dl.media md ON md.media_id = f.media_id
+                       WHERE c.run = (SELECT max(run) FROM clusters) AND c.cluster = ?
+                       ORDER BY c.prob DESC LIMIT 16""",
+                    (f["cluster"],),
+                ).fetchall()
+                look_html += (
+                    f"<p class=meta>cluster {f['cluster']}: {f['faces']} faces, "
+                    f"median similarity {f['median']:.2f} — label it with "
+                    f"<code>faces label --cluster {f['cluster']} --name …</code></p>"
+                    f"<div class=grid>{''.join(map(thumb, faces_in))}</div>"
+                )
         body += f"""<section><h2>{html.escape(person)}</h2>
 <p class=meta>{labeled} labeled faces · {len(new)} new matches · {photos} photos in total</p>
 <h3>New matches, weakest first ({len(new)})</h3><div class=grid>{"".join(map(thumb, new))}</div>
-<h3>Near misses, just below {threshold:.2f} ({len(near)})</h3>
-<div class=grid>{"".join(map(thumb, near))}</div></section>"""
+<h3>Near misses ({len(near)})</h3><div class=grid>{"".join(map(thumb, near))}</div>
+{look_html}</section>"""
     page = f"""<!doctype html><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Face matches</title><style>{REPORT_CSS}
 figure {{ margin: 0 }} figcaption {{ font-size: 11px; color: var(--mute); text-align: center }}
 h3 {{ font-size: 13px; margin: 12px 0 6px }}</style>
 <h1>Face matches — run {run}</h1>
-<p>Threshold {threshold:.2f}. Numbers under faces are face ids and scores; correct mistakes with
-<code>remini-dl faces label --face ID --name NAME</code>
-(or <code>--name -</code> for "not my child").</p>
+<p>Under each face: face id and its margin over the closest competitor (another child, a
+classmate cluster, or faces marked "not mine"). Needed: {params.margin:+.2f} in the child's own
+feeds, {params.margin_outside:+.2f} elsewhere (marked "out"). Correct mistakes with
+<code>remini-dl faces label --face ID --name NAME</code> (or <code>--name -</code>).</p>
 {body}"""
     out_path.write_text(page)
     db.close()

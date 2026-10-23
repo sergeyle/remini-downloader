@@ -26,10 +26,8 @@ remini-dl export [--dry-run]    # copy media showing my children into library_di
 remini-dl run                   # scheduled job: sync + download, faces scan + match, export
 
 # face matching (pip extra `faces`)
-remini-dl faces scan            # detect + embed faces in new downloads
-remini-dl faces cluster         # HDBSCAN over all faces → HTML contact sheet in state/faces/
-remini-dl faces label --cluster 42 --name Max    # or --face ID (repeatable); --name - = not mine
-remini-dl faces match           # score faces vs labeled children → review sheet
+remini-dl faces app             # web app: setup → choose your children → review (see below)
+remini-dl faces scan | cluster | label | match   # the same steps from the command line
 ```
 
 Exit codes: `0` ok · `1` some feeds/downloads failed (retried next run) · `2` login rejected or
@@ -48,19 +46,51 @@ skipped with exit `0`.
 - **Layout:** `{feed}/{yyyy}/{date}_{album}/{date}_{post}_{pos}_{id}.{ext}`, configurable.
   Point it outside Synology Photos' indexed folders: other children are in class photos.
 
-## Face matching and the library
+## Tagging your children (face matching)
 
-1. `faces scan`, then `faces cluster`, and look at the contact sheet.
-2. Label your children's clusters (`faces label --cluster N --name X`, using the names from
-   `child_names`) and fix individual faces with `--face ID`.
-3. `faces match` writes a review sheet (new matches weakest first, near misses). The default
-   threshold, 0.41, was reviewed as 100% precise; `--calibrate` prints a data-driven suggestion.
-4. `export` copies every photo/video where a child is face-matched or tagged in Remini into
-   `library_dir/{yyyy}/{date}/`, tagged with all of them (`PersonInImage` + keywords). A copy
-   you delete is never re-exported; newly found children are added to existing copies.
+Optional (`pip install -e '.[faces]'`, or the `faces` Docker image). Runs entirely on your
+machine: photos, faces and decisions never leave it.
 
-Faces, embeddings and labels live in `state/faces.sqlite` and `state/faces/`. They include
-other children's faces, so keep them local.
+```
+remini-dl faces app             # opens http://127.0.0.1:8765
+```
+
+1. **Setup**: scan the downloaded photos for faces, then group similar faces. Re-grouping after
+   new downloads is safe: your choices are kept (they're stored per face).
+2. **Your children**: for each child, groups are ranked by how often they appear in that
+   child's own photos (personal feed, or teacher-tagged). A clear winner is marked *Suggested*.
+   Confirm it with "This is …", or pick other groups (a child may span several). "Not … (undo
+   choice)" removes only what that choice added; faces you labeled one by one are kept.
+3. **Review matches**: every face is scored against your choices and against everyone it could
+   be confused with (classmates, faces you marked "not mine"). Review the weakest matches and the
+   near misses: click a face to see the whole photo with every face outlined.
+   - <kbd>Y</kbd> it's them · <kbd>N</kbd> not mine · <kbd>S</kbd> not sure · <kbd>O</kbd> other
+     child · <kbd>U</kbd> undo · <kbd>←</kbd>/<kbd>→</kbd> next/previous
+   - Click any outlined face in the photo to label that one instead; "X is here" marks a photo
+     where your child is present but no face could be detected (e.g. back to the camera).
+   - "Confirm all unmarked" / "Mark all unmarked as not mine" finish a section in one click;
+     both make future matching better.
+4. **Undo / History** (header, or ⌘Z / Ctrl+Z): every decision in either step is logged and can
+   be reverted, the latest one or any earlier one.
+
+Matching rules (tunable in the config): a face is your child if it is similar enough to the
+faces you chose (`face_floor`) and beats the closest competitor by `face_margin` in the child's
+own feeds, or by the stricter `face_margin_outside` in other classrooms. Classroom membership
+comes from Remini on every sync, so moving up a class needs no change. Each child counts at
+most once per photo, and of two children in one photo a far weaker match is dropped.
+
+`export` then copies every photo/video showing your children (face-matched, marked present, or
+tagged in Remini) into `library_dir/{yyyy}/{date}/`, tagged with all of them.
+
+On a NAS, run the app in the container with the port bound to localhost and reach it through
+an SSH tunnel:
+
+```
+sudo docker compose run --rm -p 127.0.0.1:8765:8765 remini-dl faces app --host 0.0.0.0 --no-open
+ssh -L 8765:127.0.0.1:8765 you@nas     # then open http://127.0.0.1:8765 on your laptop
+```
+
+CLI equivalents exist for scripting: `faces scan | cluster | label | match`.
 
 ## Local use
 

@@ -9,6 +9,7 @@ existing copy is re-tagged in place.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -28,7 +29,8 @@ EXPORT_TYPES = ("image", "video")
 
 
 def face_matches(config: Config) -> dict[str, set[str]]:
-    """media_id -> children matched by face in the latest match run (empty if never run)."""
+    """media_id -> children matched by face in the latest match run, plus photo-level labels
+    (empty if faces were never run)."""
     path = config.state_dir / "faces.sqlite"
     if not path.exists():
         return {}
@@ -40,6 +42,9 @@ def face_matches(config: Config) -> dict[str, set[str]]:
                WHERE m.run = ? AND m.person IS NOT NULL""",
             (run,),
         ).fetchall()
+        # children marked present in a photo even though no face matched them
+        with contextlib.suppress(sqlite3.OperationalError):
+            rows += db.execute("SELECT media_id, person FROM photo_labels").fetchall()
     except sqlite3.OperationalError:  # faces DB without match tables yet
         return {}
     finally:
