@@ -207,12 +207,15 @@ def run_all() -> None:
 
 
 def _faces_and_export(cfg: Config, log: logging.Logger) -> int:
+    """Face scan + match, then export: separate steps, so a face failure never blocks the
+    export (videos and already-matched photos still get exported)."""
+    code = 0
     try:
         from remini_dl import faces
     except ImportError:
-        faces = None  # image without the faces extra: export Remini-tagged media only
-    try:
-        if faces is not None and (cfg.state_dir / "faces.sqlite").exists():
+        faces = None  # image without the faces extra: export by teacher tags only
+    if faces is not None and (cfg.state_dir / "faces.sqlite").exists():
+        try:
             stats = faces.scan(cfg)
             typer.echo(
                 f"Faces: scanned {stats.get('images', 0)} images, {stats.get('faces', 0)} faces"
@@ -222,19 +225,28 @@ def _faces_and_export(cfg: Config, log: logging.Logger) -> int:
                 typer.echo(f"Faces: photos matched {summary['photos_matched']}")
             except ValueError as e:  # no labels yet
                 typer.echo(f"Faces: matching skipped ({e})")
-        if cfg.library_dir is not None:
-            from remini_dl import library
+        except Exception:
+            log.exception("face scan/match failed")
+            code = EXIT_PARTIAL
+    if cfg.library_dir is not None:
+        from remini_dl import library
 
+        try:
             store = Store(cfg.db_path)
             try:
-                stats = library.export(cfg, store)
+                stats, stale = library.export(cfg, store)
             finally:
                 store.close()
             typer.echo("Export: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
-    except Exception:
-        log.exception("faces/export failed")
-        return EXIT_PARTIAL  # downloads are safe; retried next run
-    return 0
+            if stale:
+                typer.echo(
+                    f"Export: {len(stale)} library copies no longer qualify; "
+                    "see `remini-dl export --list-stale`"
+                )
+        except Exception:
+            log.exception("export failed")
+            code = EXIT_PARTIAL
+    return code
 
 
 def _ping(cfg: Config, code: int) -> None:
@@ -400,8 +412,11 @@ def rewrite_metadata(
 @app.command("export")
 def export_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Report what would be exported"),
+    list_stale: bool = typer.Option(
+        False, "--list-stale", help="Also print library copies that no longer show my children"
+    ),
 ) -> None:
-    """Copy photos/videos showing my children (face-matched or Remini-tagged) to library_dir."""
+    """Copy photos/videos showing my children into library_dir (see README for the rules)."""
     from remini_dl import library
 
     cfg = state.config
@@ -410,7 +425,7 @@ def export_cmd(
         with nullcontext() if dry_run else run_lock(cfg.state_dir / "sync.lock"):
             store = Store(cfg.db_path)
             try:
-                stats = library.export(cfg, store, dry_run=dry_run)
+                stats, stale = library.export(cfg, store, dry_run=dry_run)
             finally:
                 store.close()
     except AlreadyRunning as e:
@@ -422,6 +437,12 @@ def export_cmd(
     typer.echo(
         ("Dry run: " if dry_run else "") + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
     )
+    if stale and list_stale:
+        typer.echo("Library copies that no longer show any of my children (not deleted):")
+        for path in stale:
+            typer.echo(f"  {path}")
+    elif stale:
+        typer.echo(f"{len(stale)} library copies no longer qualify; list them with --list-stale")
 
 
 faces_app = typer.Typer(no_args_is_help=True, help="Face detection and clustering (extra: faces)")
@@ -445,6 +466,22 @@ def faces_scan(limit: int | None = typer.Option(None, help="Scan at most N new i
         f"Scanned {stats.get('images', 0)} images: {stats.get('faces', 0)} faces, "
         f"{stats.get('errors', 0)} unreadable, {stats.get('missing', 0)} missing on disk."
     )
+
+
+@faces_app.command("bench")
+def faces_bench(n: int = typer.Option(20, help="Photos to test")) -> None:
+    """Check the face model runs here and agrees with the stored scan (writes nothing)."""
+    import json
+
+    from remini_dl import faces
+
+    try:
+        result = faces.bench(state.config, n)
+    except ValueError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(EXIT_FATAL) from e
+    typer.echo(json.dumps(result, indent=1))
+    raise typer.Exit(0 if result["agrees"] else EXIT_FATAL)
 
 
 @faces_app.command("cluster")

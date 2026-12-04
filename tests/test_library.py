@@ -61,61 +61,107 @@ def downloaded(store, cfg, *posts, media):
         )
 
 
-def test_exports_tagged_and_face_matched_with_canonical_names(cfg, store, tagged, monkeypatch):
+def evidence(scanned=(), matched=None, here=None, absent=None):
+    ev = library.FaceEvidence(scanned=set(scanned))
+    for target, values in ((ev.matched, matched), (ev.here, here), (ev.absent, absent)):
+        for mid, people in (values or {}).items():
+            target[mid] |= set(people)
+    return ev
+
+
+def test_rules_tags_faces_videos_and_decisions(cfg, store, tagged, monkeypatch):
     downloaded(
         store,
         cfg,
-        post(1, "2026-10-01 10:00:00", media=["a"], entities=[5000, 100]),  # Remini-tagged
-        post(2, "2026-10-02 10:00:00", media=["b"]),  # face-matched only
-        post(3, "2026-10-03 10:00:00", media=["c", "doc"]),  # nobody
-        media=[
-            digital_content("a"),
-            digital_content("b"),
-            digital_content("c"),
-            digital_content("doc", "datafile", "pdf"),
-        ],
+        post(1, "2026-10-01 10:00:00", media=["a"], entities=[5000, 100]),  # tagged, face found
+        post(2, "2026-10-02 10:00:00", media=["b"], entities=[5000, 100]),  # tagged, no face
+        post(3, "2026-10-03 10:00:00", media=["c"]),  # face-matched only
+        post(4, "2026-10-04 10:00:00", media=["d"], entities=[5000, 100]),  # tagged, never scanned
+        post(5, "2026-10-05 10:00:00", media=["v"]),  # untagged video
+        post(6, "2026-10-06 10:00:00", media=["e"], entities=[5000, 100]),  # tagged, "is here"
+        post(7, "2026-10-07 10:00:00", media=["f"]),  # matched, then "not in this photo"
+        media=[digital_content(x) for x in "abcdef"] + [digital_content("v", "video", "mp4")],
     )
-    monkeypatch.setattr(library, "face_matches", lambda c: {"b": {"Ann", "Ben"}, "a": {"Ann"}})
-
-    stats = library.export(cfg, store)
-    assert stats["exported"] == 2 and stats["with Ann"] == 2 and stats["with Ben"] == 1
-    assert (cfg.library_dir / "2026/2026-10-01/a.jpg").read_bytes() == b"a"
-    assert (cfg.library_dir / "2026/2026-10-02/b.jpg").exists()
-    assert sorted(tagged) == [("staging", "a", ["Ann"]), ("staging", "b", ["Ann", "Ben"])]
+    monkeypatch.setattr(
+        library,
+        "face_evidence",
+        lambda c: evidence(
+            scanned="abcef",
+            matched={"a": ["Ann"], "c": ["Ann", "Ben"], "f": ["Ann"]},
+            here={"e": ["Ann"]},
+            absent={"f": ["Ann"]},
+        ),
+    )
+    stats, stale = library.export(cfg, store)
+    exported = dict(store.db.execute("SELECT media_id, people FROM exports").fetchall())
+    assert {k: json.loads(v) for k, v in exported.items()} == {
+        "a": ["Ann"],
+        "c": ["Ann", "Ben"],
+        "d": ["Ann"],
+        "v": [],
+        "e": ["Ann"],
+    }
+    assert "b" not in exported and "f" not in exported  # tag alone / overruled
+    assert stale == [] and stats["exported"] == 5
     assert not list(cfg.library_dir.rglob("*.part.*"))
 
-    # second run: nothing to do
-    assert library.export(cfg, store)["unchanged"] == 2
+
+def test_canonical_names_and_idempotence(cfg, store, tagged, monkeypatch):
+    downloaded(
+        store,
+        cfg,
+        post(1, "2026-10-01 10:00:00", media=["a"], entities=[5000, 100]),
+        media=[digital_content("a")],
+    )
+    monkeypatch.setattr(library, "face_evidence", lambda c: evidence())  # faces never used
+    stats, _ = library.export(cfg, store)
+    assert stats["with Ann"] == 1  # child_names {100: "Ann"}, not "Ann Doe"
+    assert (cfg.library_dir / "2026/2026-10-01/a.jpg").read_bytes() == b"a"
+    assert tagged == [("staging", "a", ["Ann"])]
+    assert library.export(cfg, store)[0]["unchanged"] == 1
 
 
-def test_deleted_copies_stay_deleted_and_new_people_retag(cfg, store, tagged, monkeypatch):
+def test_deleted_copies_stay_deleted_retag_and_stale(cfg, store, tagged, monkeypatch):
     downloaded(
         store,
         cfg,
         post(1, "2026-10-01 10:00:00", media=["a"]),
         post(2, "2026-10-02 10:00:00", media=["b"]),
-        media=[digital_content("a"), digital_content("b")],
+        post(3, "2026-10-03 10:00:00", media=["c"]),
+        media=[digital_content(x) for x in "abc"],
     )
-    monkeypatch.setattr(library, "face_matches", lambda c: {"a": {"Ann"}, "b": {"Ann"}})
+    monkeypatch.setattr(
+        library,
+        "face_evidence",
+        lambda c: evidence(scanned="abc", matched={m: ["Ann"] for m in "abc"}),
+    )
     library.export(cfg, store)
     (cfg.library_dir / "2026/2026-10-01/a.jpg").unlink()  # user removes it
 
     monkeypatch.setattr(
-        library, "face_matches", lambda c: {"a": {"Ann", "Ben"}, "b": {"Ann", "Ben"}}
+        library,
+        "face_evidence",
+        lambda c: evidence(
+            scanned="abc", matched={"a": ["Ann", "Ben"], "b": ["Ann", "Ben"]}, absent={"c": ["Ann"]}
+        ),
     )
-    stats = library.export(cfg, store)
+    stats, stale = library.export(cfg, store)
     assert stats["deleted_by_user"] == 1 and stats["retagged"] == 1
     assert not (cfg.library_dir / "2026/2026-10-01/a.jpg").exists()
     people = store.db.execute("SELECT people FROM exports WHERE media_id='b'").fetchone()[0]
     assert json.loads(people) == ["Ann", "Ben"]
+    assert stale == ["2026/2026-10-03/c.jpg"]  # reported, not deleted
+    assert (cfg.library_dir / "2026/2026-10-03/c.jpg").exists()
 
 
 def test_dry_run_and_missing_library(cfg, store, tagged, monkeypatch):
     downloaded(
         store, cfg, post(1, "2026-10-01 10:00:00", media=["a"]), media=[digital_content("a")]
     )
-    monkeypatch.setattr(library, "face_matches", lambda c: {"a": {"Ann"}})
-    assert library.export(cfg, store, dry_run=True)["exported"] == 1
+    monkeypatch.setattr(
+        library, "face_evidence", lambda c: evidence(scanned="a", matched={"a": ["Ann"]})
+    )
+    assert library.export(cfg, store, dry_run=True)[0]["exported"] == 1
     assert not list(cfg.library_dir.iterdir()) and not tagged
     cfg.library_dir.rmdir()
     with pytest.raises(FileNotFoundError):

@@ -31,7 +31,10 @@ class ReviewApp:
         self.config = config
         self.params = params
         self.token = secrets.token_urlsafe(24)
-        self.lock = threading.Lock()  # one writer at a time (labels, re-match)
+        # All database access goes through this lock, reads included: SQLite's unix VFS can
+        # deadlock when threads open and close connections to the same file concurrently
+        # (the page fetches dozens of crops in parallel). One local user doesn't need more.
+        self.lock = threading.RLock()
         self.scan_progress = {"running": False, "done": 0, "total": 0, "error": None}
 
     def page(self) -> bytes:
@@ -95,9 +98,8 @@ class ReviewApp:
 
     def photo_label(self, body: dict) -> dict:
         with self.lock:
-            faces.set_photo_label(
-                self.config, str(body["media"]), str(body["name"]), bool(body.get("present", True))
-            )
+            state = body.get("state", True if body.get("present", True) else None)
+            faces.set_photo_label(self.config, str(body["media"]), str(body["name"]), state)
         return faces.photo_faces(self.config, str(body["media"]))
 
     def rematch(self) -> dict:
@@ -148,29 +150,33 @@ def make_handler(app: ReviewApp) -> type[BaseHTTPRequestHandler]:
             url = urlparse(self.path)
             parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
             try:
-                if not parts:
-                    self._send(HTTPStatus.OK, app.page(), "text/html; charset=utf-8")
-                elif parts == ["api", "state"]:
-                    self._json(app.state())
-                elif parts == ["api", "status"]:
-                    self._json(app.status())
-                elif parts == ["api", "clusters"]:
-                    self._json(faces.cluster_overview(app.config))
-                elif parts == ["api", "history"]:
-                    self._json(faces.history(app.config))
-                elif len(parts) == 4 and parts[:2] == ["api", "photo"] and parts[3] == "faces":
-                    self._json(faces.photo_faces(app.config, parts[2]))
-                elif len(parts) == 2 and parts[0] == "crop" and parts[1].isdigit():
-                    self._file(app.crop(int(parts[1])), "image/jpeg")
-                elif len(parts) == 2 and parts[0] == "photo":
-                    path = app.photo(parts[1])
-                    ctype = "image/png" if path and path.suffix.lower() == ".png" else "image/jpeg"
-                    self._file(path, ctype)
-                else:
-                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                with app.lock:
+                    self._get(parts)
             except Exception as e:  # noqa: BLE001 — report to the page, keep serving
                 log.exception("GET %s", self.path)
                 self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def _get(self, parts: list[str]) -> None:
+            if not parts:
+                self._send(HTTPStatus.OK, app.page(), "text/html; charset=utf-8")
+            elif parts == ["api", "state"]:
+                self._json(app.state())
+            elif parts == ["api", "status"]:
+                self._json(app.status())
+            elif parts == ["api", "clusters"]:
+                self._json(faces.cluster_overview(app.config))
+            elif parts == ["api", "history"]:
+                self._json(faces.history(app.config))
+            elif len(parts) == 4 and parts[:2] == ["api", "photo"] and parts[3] == "faces":
+                self._json(faces.photo_faces(app.config, parts[2]))
+            elif len(parts) == 2 and parts[0] == "crop" and parts[1].isdigit():
+                self._file(app.crop(int(parts[1])), "image/jpeg")
+            elif len(parts) == 2 and parts[0] == "photo":
+                path = app.photo(parts[1])
+                ctype = "image/png" if path and path.suffix.lower() == ".png" else "image/jpeg"
+                self._file(path, ctype)
+            else:
+                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
         def do_POST(self) -> None:
             if not secrets.compare_digest(self.headers.get("X-Review-Token", ""), app.token):
@@ -179,25 +185,29 @@ def make_handler(app: ReviewApp) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length") or 0)
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
-                if self.path == "/api/label":
-                    self._json(app.label(body))
-                elif self.path == "/api/photo_label":
-                    self._json(app.photo_label(body))
-                elif self.path == "/api/rematch":
-                    self._json(app.rematch())
-                elif self.path == "/api/assign":
-                    self._json(app.assign(body))
-                elif self.path == "/api/undo":
-                    self._json(app.undo(body))
-                elif self.path == "/api/scan":
-                    self._json(app.start_scan())
-                elif self.path == "/api/cluster":
-                    self._json(app.cluster())
-                else:
-                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                with app.lock:
+                    self._post(body)
             except Exception as e:  # noqa: BLE001
                 log.exception("POST %s", self.path)
                 self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def _post(self, body: dict) -> None:
+            if self.path == "/api/label":
+                self._json(app.label(body))
+            elif self.path == "/api/photo_label":
+                self._json(app.photo_label(body))
+            elif self.path == "/api/rematch":
+                self._json(app.rematch())
+            elif self.path == "/api/assign":
+                self._json(app.assign(body))
+            elif self.path == "/api/undo":
+                self._json(app.undo(body))
+            elif self.path == "/api/scan":
+                self._json(app.start_scan())
+            elif self.path == "/api/cluster":
+                self._json(app.cluster())
+            else:
+                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
     return Handler
 
@@ -206,4 +216,5 @@ def serve(
     config: Config, params: faces.MatchParams, port: int, host: str = "127.0.0.1"
 ) -> ThreadingHTTPServer:
     app = ReviewApp(config, params)
+    ThreadingHTTPServer.request_queue_size = 64  # the grid loads many thumbnails at once
     return ThreadingHTTPServer((host, port), make_handler(app))

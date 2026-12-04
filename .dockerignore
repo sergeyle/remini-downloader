@@ -6,6 +6,7 @@ probe-out
 probe-out.log
 tests
 scripts
+!scripts/requirements.py
 *.md
 config.yaml
 .env

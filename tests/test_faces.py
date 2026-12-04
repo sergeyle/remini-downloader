@@ -213,9 +213,16 @@ def test_photo_labels(cfg):
     assert faces.photo_faces(cfg, "m1")["photo_labels"] == ["Ann"]
     from remini_dl import library
 
-    assert library.face_matches(cfg) == {"m1": {"Ann"}}
-    faces.set_photo_label(cfg, "m1", "Ann", False)
-    assert faces.photo_faces(cfg, "m1")["photo_labels"] == []
+    assert library.face_evidence(cfg).here == {"m1": {"Ann"}}
+    faces.set_photo_label(cfg, "m1", "Ann", False)  # not in this photo
+    info = faces.photo_faces(cfg, "m1")
+    assert (info["photo_labels"], info["photo_absent"]) == ([], ["Ann"])
+    assert library.face_evidence(cfg).absent == {"m1": {"Ann"}}
+    faces.revert(cfg)  # back to "is here"
+    assert faces.photo_faces(cfg, "m1")["photo_labels"] == ["Ann"]
+    faces.set_photo_label(cfg, "m1", "Ann", None)
+    info = faces.photo_faces(cfg, "m1")
+    assert (info["photo_labels"], info["photo_absent"]) == ([], [])
 
 
 def test_history_and_revert_restore_previous_labels(cfg):
@@ -331,3 +338,68 @@ def test_lookalike_cluster_competes_once_rejected_by_a_human(cfg):
     faces.label(cfg, "-", faces=[7, 8])
     _, summary = faces.match(cfg, params)
     assert not summary["flagged_clusters"] and summary["competitor_groups"] >= 1
+
+
+def test_tagged_photos_without_a_matched_face_are_listed_until_decided(tmp_path):
+    from fakes import digital_content, news_feed, post
+
+    from remini_dl.feeds import Feed
+    from remini_dl.models import parse_feed
+
+    cfg = Config(out_dir=tmp_path / "out", state_dir=tmp_path / "state", child_names={100: "Ann"})
+    store = Store(cfg.db_path)
+    child = Feed("child", 100, "Ann Doe", (100,))
+    entity = {"id": "100", "type": "child", "fName": "Ann", "lName": "Doe", "dcId": ""}
+    with store.transaction():
+        store.upsert_feed(child)
+        for pid, mid in ((1, "t1"), (2, "t2"), (3, "t3")):  # one multi-photo post, split
+            pg = parse_feed(
+                news_feed(
+                    [post(pid, "2026-12-02 10:00:00", media=[mid], entities=[100])],
+                    [digital_content(mid)],
+                    [entity],
+                )
+            )
+            store.upsert_post(pg.posts[0], child, pg.entities)
+        store.db.execute("UPDATE media SET status='downloaded', local_path=media_id || '.jpg'")
+    store.close()
+    rng = np.random.default_rng(13)
+    c = rng.normal(size=32)
+    # Ann's references in other photos; t1 shows Ann (labeled), t2/t3 only other children
+    seed_faces(
+        cfg,
+        person(rng, c, 5) + [unit(rng.normal(size=32)) for _ in range(3)],
+        [0] * 5 + [-1] * 3,
+        photos=[f"r{i}" for i in range(5)] + ["t1", "t2", "t3"],
+    )
+    db = faces._connect_uri(cfg)
+    db.executemany(
+        "INSERT INTO scans VALUES (?, ?, 1, 10, 10, NULL, 'x')",
+        [(m, faces.MODEL) for m in ("t1", "t2", "t3")],
+    )
+    db.commit()
+    db.close()
+    faces.label(cfg, "Ann", cluster=0)
+    faces.label(cfg, "Ann", faces=[6])
+    faces.match(cfg, faces.MatchParams())
+
+    def tagged():
+        lists = faces.review_data(cfg, faces.MatchParams())["lists"]["Ann"]
+        return [i["media"] for i in lists["tagged"]]
+
+    assert tagged() == ["t2", "t3"]  # t1 is settled by the labeled face
+    faces.set_photo_label(cfg, "t2", "Ann", True)
+    faces.set_photo_label(cfg, "t3", "Ann", False)
+    assert tagged() == []
+
+
+def test_childs_own_group_is_neither_competitor_nor_flagged(cfg):
+    rng = np.random.default_rng(14)
+    c = rng.normal(size=32)
+    seed_faces(cfg, person(rng, c, 10, 0.15), [0] * 10)  # one group: Ann's
+    faces.label(cfg, "Ann", faces=[1, 2, 3, 4, 5, 6])  # most of it labeled, 4 newer faces not
+    run, summary = faces.match(cfg, faces.MatchParams(suspicious=-1.0))
+    assert summary["flagged_clusters"] == [] and summary["competitor_groups"] == 0
+    assert all(matches(cfg, run)[i] == "Ann" for i in (7, 8, 9, 10))
+    ov = faces.cluster_overview(cfg)
+    assert ov["clusters"][0]["unlabeled"] == 4

@@ -12,6 +12,7 @@ stays local.
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import html
 import json
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS events (       -- every labeling decision, for undo/h
 );
 CREATE TABLE IF NOT EXISTS photo_labels (
     media_id   TEXT NOT NULL,
-    person     TEXT NOT NULL,           -- a child shown in the photo even though no face says so
+    person     TEXT NOT NULL,           -- a child, decided for the whole photo
+    present    INTEGER NOT NULL DEFAULT 1, -- 1: is here (no face needed); 0: not in this photo
     labeled_at TEXT NOT NULL,
     PRIMARY KEY (media_id, person)
 );
@@ -80,6 +82,14 @@ CREATE TABLE IF NOT EXISTS matches (
     score   REAL NOT NULL,
     second  REAL NOT NULL,
     PRIMARY KEY (run, face_id)
+);
+CREATE TABLE IF NOT EXISTS match_flags (   -- unlabeled clusters that look like a child
+    run         TEXT NOT NULL,          -- match run
+    cluster_run TEXT NOT NULL,
+    cluster     INTEGER NOT NULL,
+    person      TEXT NOT NULL,
+    median      REAL NOT NULL,
+    faces       INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS clusters (
     run      TEXT NOT NULL,
@@ -182,6 +192,85 @@ def scan(config: Config, *, limit: int | None = None, progress=None) -> dict[str
     db.commit()
     db.close()
     return dict(stats)
+
+
+def bench(config: Config, n: int = 20) -> dict:
+    """Run detection + embedding on n already-scanned photos without writing anything, and
+    compare with the stored results: proves the model runs on this CPU and agrees with the
+    machine that did the original scan (cosine of embeddings for the same face)."""
+    import platform
+    import time
+
+    import cv2
+    import onnxruntime
+
+    db = _connect_uri(config)
+    rows = db.execute(
+        """SELECT s.media_id, m.local_path FROM scans s JOIN dl.media m USING (media_id)
+           WHERE s.model = ? AND s.n_faces > 0 ORDER BY s.media_id LIMIT ?""",
+        (MODEL, n * 3),
+    ).fetchall()
+    stored = defaultdict(list)
+    for r in (
+        db.execute(
+            f"SELECT media_id, x1, y1, x2, y2, embedding FROM faces WHERE model=? AND media_id IN "
+            f"({','.join('?' * len(rows))})",
+            (MODEL, *[r["media_id"] for r in rows]),
+        )
+        if rows
+        else ()
+    ):
+        stored[r["media_id"]].append(r)
+    db.close()
+
+    flags = ""
+    with contextlib.suppress(OSError):
+        flags = Path("/proc/cpuinfo").read_text()
+    t0 = time.perf_counter()
+    app = _load_model(config)
+    load_s = time.perf_counter() - t0
+    times, cosines, found, expected, images = [], [], 0, 0, 0
+    for r in rows:
+        path = config.out_dir / r["local_path"]
+        if images >= n or not path.exists():
+            continue
+        img = cv2.imread(str(path))
+        t = time.perf_counter()
+        got = app.get(img)
+        times.append(time.perf_counter() - t)
+        images += 1
+        expected += len(stored[r["media_id"]])
+        found += len(got)
+        for ref in stored[r["media_id"]]:
+            box = (ref["x1"], ref["y1"], ref["x2"], ref["y2"])
+            best = max(got, key=lambda f: _iou(box, f.bbox), default=None)
+            if best is not None and _iou(box, best.bbox) > 0.5:
+                e = np.frombuffer(ref["embedding"], dtype=np.float32)
+                cosines.append(float(e @ best.normed_embedding))
+    if not images:
+        raise ValueError(f"no scanned photos found under {config.out_dir} (is the share mounted?)")
+    cos = np.array(cosines) if cosines else np.array([np.nan])
+    return {
+        "machine": platform.machine(),
+        "cpu_avx": " avx " in flags or flags.endswith(" avx"),
+        "cpu_avx2": " avx2 " in flags,
+        "onnxruntime": onnxruntime.__version__,
+        "model_load_s": round(load_s, 1),
+        "images": images,
+        "s_per_image": round(float(np.mean(times)), 2) if times else None,
+        "faces_found_vs_stored": [found, expected],
+        "embedding_cosine_min": round(float(np.nanmin(cos)), 4),
+        "embedding_cosine_median": round(float(np.nanmedian(cos)), 4),
+        "agrees": bool(cosines) and float(np.nanmin(cos)) > 0.99,
+    }
+
+
+def _iou(a, b) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
 
 
 def _crop(img, bbox):
@@ -447,13 +536,8 @@ def revert(config: Config, event_id: int | None = None) -> dict | None:
         return None
     before = json.loads(row["before"])
     if row["kind"] == "photo":
-        media_id, person, present = before["media"], before["person"], before["present"]
-        if present:
-            db.execute(
-                "INSERT OR REPLACE INTO photo_labels VALUES (?, ?, ?)", (media_id, person, _now())
-            )
-        else:
-            db.execute("DELETE FROM photo_labels WHERE media_id=? AND person=?", (media_id, person))
+        state = before["state"] if "state" in before else (True if before["present"] else None)
+        _write_photo_label(db, before["media"], before["person"], state)
     else:
         for fid, state in before.items():
             if state is None:
@@ -491,40 +575,48 @@ def photo_faces(config: Config, media_id: str) -> dict:
             (run, media_id, MODEL),
         )
     ]
-    people = [
-        p
-        for (p,) in db.execute(
-            "SELECT person FROM photo_labels WHERE media_id = ? ORDER BY person", (media_id,)
-        )
-    ]
+    rows = db.execute(
+        "SELECT person, present FROM photo_labels WHERE media_id = ? ORDER BY person", (media_id,)
+    ).fetchall()
     db.close()
-    return {"media": media_id, "faces": faces_, "photo_labels": people}
+    return {
+        "media": media_id,
+        "faces": faces_,
+        "photo_labels": [p for p, present in rows if present],
+        "photo_absent": [p for p, present in rows if not present],
+    }
 
 
-def set_photo_label(config: Config, media_id: str, person: str, present: bool) -> None:
+def set_photo_label(config: Config, media_id: str, person: str, state: bool | None) -> None:
+    """Decide for a whole photo: True = the child is here (even without a matched face),
+    False = not in this photo (a teacher tag or face match is overruled), None = undecided."""
     db = _connect_uri(config)
-    was = (
-        db.execute(
-            "SELECT 1 FROM photo_labels WHERE media_id=? AND person=?", (media_id, person)
-        ).fetchone()
-        is not None
-    )
-    if was != present:
+    row = db.execute(
+        "SELECT present FROM photo_labels WHERE media_id=? AND person=?", (media_id, person)
+    ).fetchone()
+    was = None if row is None else bool(row[0])
+    if was != state:
+        what = {True: "is here", False: "not in this photo", None: "undecided"}[state]
         _log(
             db,
             "photo",
-            f"photo: {person} {'is here' if present else 'removed'}",
-            {"media": media_id, "person": person, "present": was},
+            f"photo: {person} {what}",
+            {"media": media_id, "person": person, "state": was},
         )
-    if present:
-        db.execute(
-            "INSERT OR REPLACE INTO photo_labels VALUES (?, ?, ?)",
-            (media_id, person, dt.datetime.now(dt.UTC).isoformat(timespec="seconds")),
-        )
-    else:
-        db.execute("DELETE FROM photo_labels WHERE media_id=? AND person=?", (media_id, person))
+        _write_photo_label(db, media_id, person, state)
     db.commit()
     db.close()
+
+
+def _write_photo_label(db: sqlite3.Connection, media_id: str, person: str, state) -> None:
+    if state is None:
+        db.execute("DELETE FROM photo_labels WHERE media_id=? AND person=?", (media_id, person))
+    else:
+        db.execute(
+            "INSERT OR REPLACE INTO photo_labels (media_id, person, labeled_at, present) "
+            "VALUES (?, ?, ?, ?)",
+            (media_id, person, _now(), int(state)),
+        )
 
 
 def children(config: Config, db: sqlite3.Connection) -> list[dict]:
@@ -607,7 +699,6 @@ def cluster_overview(config: Config, samples: int = 12) -> dict:
         (run,),
     ):
         members[r["cluster"]].append(r)
-    db.close()
 
     clusters = []
     for c, rows in members.items():
@@ -623,9 +714,21 @@ def cluster_overview(config: Config, samples: int = 12) -> dict:
                     k["name"]: sum(r["media_id"] in own[k["id"]] for r in rows) for k in kids
                 },
                 "labels": dict(labels),
+                "unlabeled": sum(r["person"] is None for r in rows),
                 "manual": sum(r["source"] == "manual" for r in rows),
             }
         )
+    flags = {
+        r["cluster"]: {"person": r["person"], "median": r["median"]}
+        for r in db.execute(
+            """SELECT cluster, person, median FROM match_flags
+               WHERE run = (SELECT max(run) FROM matches) AND cluster_run = ?""",
+            (run,),
+        )
+    }
+    db.close()
+    for cl in clusters:
+        cl["looks_like"] = flags.get(cl["id"])
     suggested = {}
     for k in kids:
         name = k["name"]
@@ -663,7 +766,10 @@ def review_data(config: Config, params: MatchParams, near_band: float = 0.08) ->
         (run,),
     ).fetchall()
     kids = sorted({r["best"] for r in rows if r["best"] != NOT_MINE})
-    out = {k: {"new": [], "near": [], "unsure": [], "photos": set(), "settled": 0} for k in kids}
+    out = {
+        k: {"new": [], "near": [], "unsure": [], "tagged": [], "photos": set(), "settled": 0}
+        for k in kids
+    }
     # Who is already accounted for in each photo, and by which face (None = photo-level mark).
     # A child counts once per photo, so other faces there can't change the outcome for them.
     present: dict[tuple[str, str], int | None] = {}
@@ -671,7 +777,7 @@ def review_data(config: Config, params: MatchParams, near_band: float = 0.08) ->
         who = r["label"] if r["label"] not in (None, NOT_MINE, NOT_SURE) else r["person"]
         if who:
             present.setdefault((r["media_id"], who), r["face_id"])
-    for media_id, person in db.execute("SELECT media_id, person FROM photo_labels"):
+    for media_id, person in db.execute("SELECT media_id, person FROM photo_labels WHERE present=1"):
         present[(media_id, person)] = None
     for r in rows:
         if r["person"] in out:
@@ -701,7 +807,45 @@ def review_data(config: Config, params: MatchParams, near_band: float = 0.08) ->
             out[r["best"]]["new"].append(item)
         elif r["score"] >= params.floor and margin >= needed - near_band:
             out[r["best"]]["near"].append(item)
+    # Photos a teacher tagged with a child but with no face of theirs found: Remini tags every
+    # photo of a multi-photo post, so the parent decides per photo ("is here" / "not in it").
+    name_of = {k["id"]: k["name"] for k in children(config, db)}
+    decided = {(m, p) for m, p in db.execute("SELECT media_id, person FROM photo_labels")}
+    seen = set()
+    for r in db.execute(
+        """SELECT m.media_id, m.local_path, pe.entity_id, s.n_faces, p.first_time_created
+           FROM dl.media m JOIN dl.posts p ON p.post_id = m.post_id
+           JOIN dl.post_entities pe ON pe.post_id = m.post_id AND pe.entity_type = 'child'
+           JOIN scans s ON s.media_id = m.media_id
+           WHERE m.type = 'image' AND m.status = 'downloaded'
+           ORDER BY p.first_time_created, m.media_id"""
+    ):
+        kid = name_of.get(r["entity_id"])
+        key = (r["media_id"], kid)
+        if kid not in out or key in present or key in decided or key in seen:
+            continue
+        seen.add(key)
+        out[kid]["tagged"].append(
+            {
+                "kind": "photo",
+                "id": f"p:{r['media_id']}",
+                "kid": kid,
+                "media": r["media_id"],
+                "path": r["local_path"],
+                "faces": r["n_faces"],
+                "bbox": None,
+                "margin": 0.0,
+                "inside": True,
+                "slack": 0.0,
+            }
+        )
     labeled = Counter(p for (p,) in db.execute("SELECT person FROM labels"))
+    flags_now = [
+        dict(r)
+        for r in db.execute(
+            "SELECT cluster, person, median, faces FROM match_flags WHERE run = ?", (run,)
+        )
+    ]
     for (media_id, person), _face in present.items():
         if person in out:
             out[person]["photos"].add(media_id)
@@ -715,6 +859,7 @@ def review_data(config: Config, params: MatchParams, near_band: float = 0.08) ->
         "run": run,
         "kids": kids,
         "lists": out,
+        "flags": flags_now,
         "labeled": dict(labeled),
         "params": {
             "floor": params.floor,
@@ -808,6 +953,8 @@ def match(config: Config, params: MatchParams) -> tuple[str, dict]:
     child_labeled = {index[f] for f, p in labels.items() if p in kids and f in index}
     not_mine = {index[f] for f, p in labels.items() if p == NOT_MINE and f in index}
     for c, rows in members.items():
+        if len(child_labeled & set(rows)) * 2 >= len(rows):
+            continue  # mostly a child's own labeled faces: that child's group, not a classmate
         rows = [r for r in rows if r not in child_labeled]
         if len(rows) < max(3, params.k):
             continue
@@ -896,6 +1043,10 @@ def match(config: Config, params: MatchParams) -> tuple[str, dict]:
             if int(ids[d[0]]) not in labels and (d[3] - d[4]) < top - params.cross_child:
                 d[1] = None
 
+    db.executemany(
+        "INSERT INTO match_flags VALUES (?, ?, ?, ?, ?, ?)",
+        [(run_id, run, f["cluster"], f["looks_like"], f["median"], f["faces"]) for f in flagged],
+    )
     db.executemany(
         "INSERT INTO matches (run, face_id, person, best, score, second, in_class) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1066,5 +1217,8 @@ def _connect_uri(config: Config) -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(photo_labels)")}
+    if "present" not in cols:  # databases from before "not in this photo" existed
+        db.execute("ALTER TABLE photo_labels ADD COLUMN present INTEGER NOT NULL DEFAULT 1")
     db.execute("ATTACH DATABASE ? AS dl", (f"file:{config.db_path.resolve()}?mode=ro",))
     return db

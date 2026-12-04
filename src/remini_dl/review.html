@@ -26,6 +26,7 @@ button:hover { border-color: var(--accent) }
 button.active { background: var(--accent); border-color: var(--accent); color: #fff }
 button.primary { background: var(--fg); color: var(--bg); border-color: var(--fg) }
 button:disabled { opacity: .5; cursor: progress }
+button.armed { background: #c0392b; border-color: #c0392b; color: #fff }
 .spacer { flex: 1 }
 main { padding: 8px 16px 40px; max-width: 1400px; margin: 0 auto }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 12px 0 }
@@ -187,13 +188,16 @@ function render() {
   const L = data.lists[kid];
   const p = data.params;
   $("summary").textContent = `${L.photos} photos · ${data.labeled[kid] || 0} labeled · ${L.settled} hidden (${kid} already in that photo) · margin ≥ ${p.margin} (own feeds), ≥ ${p.margin_outside} (other)`;
-  order = [...L.new, ...L.near, ...L.unsure];
+  order = [...L.new, ...L.near, ...L.tagged, ...L.unsure];
   const other = otherKid();
   $("vother").textContent = other ? `It's ${other} (O)` : "";
   $("vother").style.display = other ? "" : "none";
   $("vyes").textContent = `It's ${kid} (Y)`;
-  $("main").innerHTML = section("new", `New matches`, `weakest first — click the wrong ones`, L.new)
+  const fl = (data.flags || []).filter((f) => f.person === kid);
+  const hint = fl.length ? `<section><p class="meta"><b>${fl.length} separate group(s) of faces look like ${esc(kid)}</b> (${fl.map((f) => `${f.faces} faces`).join(", ")}). If they are ${esc(kid)}, adding them in <button data-view-go="pick">1 · Your children</button> first can save much of the review below.</p></section>` : "";
+  $("main").innerHTML = hint + section("new", `New matches`, `weakest first — click the wrong ones`, L.new)
                       + section("near", `Near misses`, `strongest first — click the ones that are ${esc(kid)}`, L.near)
+                      + section("tagged", `Tagged by the teacher, face not found`, `Remini tags every photo of a post: decide per photo — Y ${esc(kid)} is here · N not in this photo · S skip`, L.tagged)
                       + (L.unsure.length ? section("unsure", `Not sure`, `faces you skipped — revisit any time`, L.unsure) : "");
 }
 
@@ -209,6 +213,8 @@ function section(key, title, hint, items) {
 function markClass(id) {
   const m = marks[id];
   if (m === undefined) return ["", ""];
+  if (m === "here") return ["yes", `${kid} is here`];
+  if (m === "absent") return ["no", "not in photo"];
   if (m === "-") return ["no", "not mine"];
   if (m === "?") return ["unsure", "not sure"];
   if (m === kid) return ["yes", kid];
@@ -217,6 +223,14 @@ function markClass(id) {
 
 function tile(it) {
   const [cls, badge] = markClass(it.id);
+  if (it.kind === "photo") {
+    return `<div class="tile ${cls}" data-id="${esc(it.id)}" tabindex="0">
+    ${badge ? `<span class="badge">${esc(badge)}</span>` : ""}
+    <img src="/photo/${encodeURIComponent(it.media)}" loading="lazy" alt="tagged photo" data-open="${esc(it.id)}" style="object-fit:cover">
+    <div class="acts"><button data-pact="here" title="${esc(kid)} is here">✓</button><button data-pact="absent" title="Not in this photo">✗</button></div>
+    <div class="cap"><span>${it.faces} face${it.faces === 1 ? "" : "s"}</span><span>photo</span></div>
+  </div>`;
+  }
   return `<div class="tile ${cls}" data-id="${it.id}" tabindex="0">
     ${badge ? `<span class="badge">${esc(badge)}</span>` : ""}
     <img src="/crop/${it.id}" loading="lazy" alt="face ${it.id}" data-open="${it.id}">
@@ -234,12 +248,24 @@ async function setMark(ids, name) {
   } catch (e) { toast("Error: " + e.message); }
 }
 
+async function setPhotoDecision(it, decision) {
+  // decision: "here" | "absent" | null (undo)
+  try {
+    const state = decision === "here" ? true : decision === "absent" ? false : null;
+    const r = await post("/api/photo_label", { media: it.media, name: kid, state });
+    if (decision === null) delete marks[it.id]; else marks[it.id] = decision;
+    if (photo && photo.media === it.media) { photo = r; renderPhotobar(); }
+    refreshTiles([it.id]);
+    toast(decision === "here" ? `${kid} is here` : decision === "absent" ? `Not in this photo` : "Decision removed");
+  } catch (e) { toast("Error: " + e.message); }
+}
+
 function refreshTiles(ids) {
   for (const id of ids) {
     const el = document.querySelector(`.tile[data-id="${id}"]`);
     if (!el) continue;
     const it = order.find((i) => i.id === id);
-    el.outerHTML = tile(it);
+    if (it) el.outerHTML = tile(it);
   }
   if ($("viewer").classList.contains("open")) { showState(); placeBoxes(); }
 }
@@ -253,7 +279,9 @@ function openAt(i) {
   img.onload = () => { placeBoxes(); drawZoom(); };
   loadPhotoFaces(it.media);
   img.src = `/photo/${encodeURIComponent(it.media)}`;
-  $("vinfo").textContent = `${pos + 1}/${order.length} · face #${it.id} · margin ${it.margin.toFixed(2)}${it.inside ? "" : " · other class"}`;
+  $("vinfo").textContent = it.kind === "photo"
+    ? `${pos + 1}/${order.length} · tagged photo · ${it.faces} face(s), none matched as ${kid}`
+    : `${pos + 1}/${order.length} · face #${it.id} · margin ${it.margin.toFixed(2)}${it.inside ? "" : " · other class"}`;
   $("viewer").classList.add("open");
   showState();
 }
@@ -276,13 +304,25 @@ function placeBoxes() {
 }
 function renderPhotobar() {
   if (!photo) return;
-  $("photobar").innerHTML = "Child in this photo but no face found: " + data.kids.map((k) =>
-    `<button data-plabel="${esc(k)}" class="${photo.photo_labels.includes(k) ? "on" : ""}">${esc(k)} is here</button>`).join("");
+  $("photobar").innerHTML = "Whole photo: " + data.kids.map((k) => {
+    const here = photo.photo_labels.includes(k), absent = (photo.photo_absent || []).includes(k);
+    return `<button data-plabel="${esc(k)}" data-pstate="here" class="${here ? "on" : ""}">${esc(k)} is here</button>`
+         + `<button data-plabel="${esc(k)}" data-pstate="absent" class="${absent ? "on" : ""}">${esc(k)} not in photo</button>`;
+  }).join(" ");
 }
-async function togglePhotoLabel(k) {
-  const present = !photo.photo_labels.includes(k);
-  try { photo = await post("/api/photo_label", { media: photo.media, name: k, present }); renderPhotobar(); toast(present ? `Photo marked: ${k} is here` : "Photo label removed"); }
-  catch (e) { toast("Error: " + e.message); }
+async function togglePhotoLabel(k, which) {
+  const on = which === "here" ? photo.photo_labels.includes(k) : (photo.photo_absent || []).includes(k);
+  const state = on ? null : which === "here";
+  try {
+    photo = await post("/api/photo_label", { media: photo.media, name: k, state });
+    renderPhotobar();
+    const it = order[pos];
+    if (it && it.kind === "photo" && it.media === photo.media && k === kid) {
+      if (state === null) delete marks[it.id]; else marks[it.id] = state ? "here" : "absent";
+      refreshTiles([it.id]);
+    }
+    toast(state === null ? "Photo decision removed" : `${k} ${state ? "is here" : "not in this photo"}`);
+  } catch (e) { toast("Error: " + e.message); }
 }
 let menuFace = null;
 function openMenu(faceId, el) {
@@ -305,6 +345,11 @@ async function menuPick(name) {
 function drawZoom() {
   // The face with 2.5x context around it: enough to judge a small face in a class photo.
   const it = order[pos], img = $("vimg"), c = $("zoom"), g = c.getContext("2d");
+  if (!it.bbox) {  // a whole-photo decision: show the photo itself
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, c.width, c.height);
+    return;
+  }
   const [x1, y1, x2, y2] = it.bbox;
   const side = Math.max(x2 - x1, y2 - y1) * 2.5, cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
   g.fillStyle = "#000"; g.fillRect(0, 0, c.width, c.height);
@@ -318,28 +363,55 @@ function showState() {
   const it = order[pos]; if (!it) return;
   const m = marks[it.id];
   const isNew = data.lists[kid].new.some((i) => i.id === it.id);
-  $("vstate").textContent = m === undefined ? (isNew ? `matched as ${kid}` : "not matched") : (m === "-" ? "✗ not mine" : m === "?" ? "? not sure" : `✓ ${m}`);
-  $("vstate").style.color = m === undefined ? "#ccc" : m === "-" ? "var(--no)" : "var(--yes)";
+  const txt = { "-": "✗ not mine", "?": "? not sure", here: `✓ ${kid} is here`, absent: "✗ not in this photo" };
+  $("vstate").textContent = m === undefined ? (it.kind === "photo" ? "undecided" : isNew ? `matched as ${kid}` : "not matched") : (txt[m] || `✓ ${m}`);
+  $("vstate").style.color = m === undefined ? "#ccc" : (m === "-" || m === "absent") ? "var(--no)" : "var(--yes)";
 }
 function closeViewer() { $("viewer").classList.remove("open"); }
-async function viewerMark(name) { const it = order[pos]; await setMark([it.id], name); if (pos < order.length - 1) openAt(pos + 1); }
+async function viewerMark(name) {
+  const it = order[pos];
+  if (it.kind === "photo") {
+    // Y: is here · N: not in this photo · S: skip · O: n/a (use the face boxes or the photo bar)
+    if (name === kid) await setPhotoDecision(it, "here");
+    else if (name === "-") await setPhotoDecision(it, "absent");
+    else if (name !== "?") { toast("Click a face, or use the buttons under the photo"); return; }
+  } else {
+    await setMark([it.id], name);
+  }
+  if (pos < order.length - 1) openAt(pos + 1);
+}
+function viewerUndo() {
+  const it = order[pos];
+  if (it.kind === "photo") setPhotoDecision(it, null); else setMark([it.id], null);
+}
 
 document.addEventListener("click", async (e) => {
   const t = e.target;
   if (t.dataset.kid) { kid = t.dataset.kid; render(); return; }
-  if (t.dataset.open) { openAt(order.findIndex((i) => i.id === +t.dataset.open)); return; }
+  if (t.dataset.open) { openAt(order.findIndex((i) => String(i.id) === t.dataset.open)); return; }
+  if (t.dataset.pact) { const it = order.find((i) => String(i.id) === t.closest(".tile").dataset.id); await setPhotoDecision(it, t.dataset.pact); return; }
   if (t.dataset.act !== undefined) { const id = +t.closest(".tile").dataset.id; await setMark([id], t.dataset.act); return; }
   if (t.dataset.bulk) {
     const which = t.dataset.bulk, name = which === "new" ? kid : "-";
     const ids = data.lists[kid][which].filter((i) => marks[i.id] === undefined).map((i) => i.id);
-    const what = which === "new" ? `as ${kid}? They become reference faces.` : `as not mine? They become examples of other children.`;
-    if (ids.length && confirm(`Label ${ids.length} unmarked faces ${what}`)) { await setMark(ids, name); render(); }
+    if (!ids.length) return;
+    // Click twice instead of confirm(): some embedded browsers auto-cancel native dialogs.
+    if (!t.dataset.armed) {
+      t.dataset.armed = "1";
+      t.dataset.label = t.textContent;
+      t.textContent = which === "new" ? `Click again: label ${ids.length} faces as ${kid}` : `Click again: mark ${ids.length} faces not mine`;
+      t.classList.add("armed");
+      setTimeout(() => { if (t.isConnected && t.dataset.armed) { delete t.dataset.armed; t.textContent = t.dataset.label; t.classList.remove("armed"); } }, 4000);
+      return;
+    }
+    delete t.dataset.armed;
+    await setMark(ids, name); render();
     return;
   }
   const fb = t.closest("[data-fbox]");
   if (fb) { e.stopPropagation(); openMenu(+fb.dataset.fbox, fb); return; }
   if (t.dataset.menu !== undefined) { await menuPick(t.dataset.menu); return; }
-  if (t.dataset.plabel) { await togglePhotoLabel(t.dataset.plabel); return; }
+  if (t.dataset.plabel) { await togglePhotoLabel(t.dataset.plabel, t.dataset.pstate); return; }
   if (!t.closest("#menu")) closeMenu();
 });
 $("vprev").onclick = () => openAt(pos - 1);
@@ -349,7 +421,7 @@ $("vyes").onclick = () => viewerMark(kid);
 $("vno").onclick = () => viewerMark("-");
 $("vunsure").onclick = () => viewerMark("?");
 $("vother").onclick = () => otherKid() && viewerMark(otherKid());
-$("vundo").onclick = () => setMark([order[pos].id], null);
+$("vundo").onclick = viewerUndo;
 $("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer") { closeMenu(); closeViewer(); } });
 document.addEventListener("keydown", (e) => {
   if (!$("viewer").classList.contains("open")) return;
@@ -361,7 +433,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "n") viewerMark("-");
   else if (k === "s") viewerMark("?");
   else if (k === "o" && otherKid()) viewerMark(otherKid());
-  else if (k === "u") setMark([order[pos].id], null);
+  else if (k === "u") viewerUndo();
   else return;
   e.preventDefault();
 });
@@ -438,18 +510,21 @@ async function renderPick() {
   const tabs = kids.map((x) => `<button data-pick="${esc(x.name)}" class="${x.name === pickKid ? "active" : ""}">${esc(x.name)}</button>`).join("");
   const mine = (cl) => (cl.labels[pickKid] || 0) >= cl.size / 2;
   const owner = (cl) => Object.entries(cl.labels).find(([p, n]) => p !== "-" && p !== "?" && n >= cl.size / 2);
-  const ranked = [...overview.clusters].sort((a, b) => (mine(b) - mine(a)) || (b.evidence[pickKid] - a.evidence[pickKid]) || (b.size - a.size));
+  const looks = (cl) => !!(cl.looks_like && cl.looks_like.person === pickKid && !mine(cl));
+  const ranked = [...overview.clusters].sort((a, b) => (mine(b) - mine(a)) || (looks(b) - looks(a)) || (b.evidence[pickKid] - a.evidence[pickKid]) || (b.size - a.size));
   const sugg = overview.suggested[pickKid];
   const chosen = ranked.filter(mine);
-  const list = showAll ? ranked : ranked.slice(0, Math.max(12, chosen.length));
+  const list = showAll ? ranked : ranked.slice(0, Math.max(12, chosen.length + ranked.filter(looks).length));
   const noPhotos = !k.personal_photos && !ranked.some((cl) => cl.evidence[pickKid]);
+  const fresh = chosen.reduce((n, cl) => n + (cl.unlabeled || 0), 0);
   const intro = noPhotos
     ? `No photos of ${esc(pickKid)} were downloaded yet (nothing in their own feed or tagged). Skip for now, or pick a group by eye.`
-    : chosen.length ? `${chosen.length} group(s) chosen for ${esc(pickKid)}. Add more if ${esc(pickKid)} appears in another group too (e.g. younger photos, glasses).`
+    : chosen.length ? `${chosen.length} group(s) chosen for ${esc(pickKid)}.${fresh ? ` They contain ${fresh} newer faces not labeled yet — label them in one click below, or review them one by one in step 2.` : ""} Add more groups if ${esc(pickKid)} appears in another one too.`
     : sugg !== undefined ? `Suggested below: the group that appears most in ${esc(pickKid)}'s own photos. Confirm it, or pick another.`
     : `Pick the group(s) that show ${esc(pickKid)}. Groups are sorted by how often they appear in ${esc(pickKid)}'s own photos.`;
   $("v-pick").innerHTML = `
     <div class="toolbar"><div class="tabs">${tabs}</div><span class="meta">${intro}</span></div>
+    ${ranked.some(looks) ? `<p class="meta">Groups marked <b>Looks like ${esc(pickKid)}</b> are very similar to the faces you chose — often newer photos (haircut, season). If they are ${esc(pickKid)}, add them.</p>` : ""}
     <div class="cards">${list.map((cl) => card(cl, mine(cl), owner(cl), cl.id === sugg)).join("")}</div>
     <div class="toolbar">${ranked.length > list.length ? `<button data-pickmore>Show all ${ranked.length} groups</button>` : ""}
       <span class="spacer"></span><button class="primary" data-view-go="review">Review matches →</button></div>`;
@@ -459,10 +534,11 @@ function card(cl, isMine, owner, isSugg) {
   const ev = cl.evidence[pickKid];
   const other = owner && owner[0] !== pickKid ? owner[0] : null;
   const action = isMine
-    ? `<button data-assign="${cl.id}" data-name="">Not ${esc(pickKid)} (undo choice)</button>`
+    ? (cl.unlabeled ? `<button class="primary" data-assign="${cl.id}" data-name="${esc(pickKid)}">Label the ${cl.unlabeled} new faces as ${esc(pickKid)}</button>` : "")
+      + `<button data-assign="${cl.id}" data-name="">Not ${esc(pickKid)} (undo choice)</button>`
     : `<button class="${isSugg ? "primary" : ""}" data-assign="${cl.id}" data-name="${esc(pickKid)}">This is ${esc(pickKid)}</button>`;
   return `<div class="card ${isMine ? "mine" : isSugg ? "suggested" : ""}">
-    <div class="row">${isSugg && !isMine ? '<span class="pill accent">Suggested</span>' : ""}${isMine ? `<span class="pill yes">${esc(pickKid)}</span>` : ""}${other ? `<span class="pill">${esc(other)}'s</span>` : ""}
+    <div class="row">${isSugg && !isMine ? '<span class="pill accent">Suggested</span>' : ""}${!isMine && cl.looks_like && cl.looks_like.person === pickKid ? `<span class="pill accent">Looks like ${esc(pickKid)} (${cl.looks_like.median.toFixed(2)})</span>` : ""}${isMine ? `<span class="pill yes">${esc(pickKid)}</span>` : ""}${other ? `<span class="pill">${esc(other)}'s</span>` : ""}
       <span class="meta">${cl.size} faces · ${cl.photos} photos · ${ev} in ${esc(pickKid)}'s own photos</span></div>
     <div class="faces">${cl.samples.map((id) => `<img src="/crop/${id}" loading="lazy" alt="">`).join("")}</div>
     <div class="row">${action}${cl.manual ? `<span class="meta">${cl.manual} faces labeled by hand</span>` : ""}</div>

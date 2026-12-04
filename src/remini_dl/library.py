@@ -1,21 +1,26 @@
 """Export photos/videos showing my children into a curated, dated library folder.
 
-A media file is exported when one of my children is face-matched in it (latest `faces match`
-run, if the faces extra has been used) or tagged in the Remini post. Copies are tagged with
-everyone found, so the library needs no per-child folders. Like downloads, an export is never
-repeated: a copy deleted from the library stays deleted; if more children are found later, the
-existing copy is re-tagged in place.
+Who is in a file:
+- videos: always exported (not face-scanned), with the children the teacher tagged;
+- face-scanned photos: children whose face matched or who were marked "is here". A teacher's
+  tag alone does not count: Remini tags every photo of a multi-photo post with the child,
+  including the photos the child isn't in;
+- photos never face-scanned (faces extra unused): the teacher's tags, as the best evidence.
+"Not in this photo" always wins. Copies are tagged with everyone found, so the library needs
+no per-child folders. An export is never repeated: a copy deleted from the library stays
+deleted; if more children are found later, the copy is re-tagged in place. Copies that no
+longer qualify are reported (`stale`), never deleted automatically.
 """
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import json
 import logging
 import shutil
 import sqlite3
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from remini_dl.annotate import Annotator
@@ -28,31 +33,52 @@ log = logging.getLogger(__name__)
 EXPORT_TYPES = ("image", "video")
 
 
-def face_matches(config: Config) -> dict[str, set[str]]:
-    """media_id -> children matched by face in the latest match run, plus photo-level labels
-    (empty if faces were never run)."""
+@dataclass
+class FaceEvidence:
+    matched: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    here: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    absent: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    scanned: set[str] = field(default_factory=set)
+
+
+def face_evidence(config: Config) -> FaceEvidence:
+    """Face matches (latest run), photo-level decisions and which photos were face-scanned.
+    Empty when the faces extra was never used."""
+    ev = FaceEvidence()
     path = config.state_dir / "faces.sqlite"
     if not path.exists():
-        return {}
+        return ev
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
+        ev.scanned = {m for (m,) in db.execute("SELECT media_id FROM scans")}
         run = db.execute("SELECT max(run) FROM matches").fetchone()[0]
-        rows = db.execute(
+        for media_id, person in db.execute(
             """SELECT f.media_id, m.person FROM matches m JOIN faces f ON f.id = m.face_id
                WHERE m.run = ? AND m.person IS NOT NULL""",
             (run,),
-        ).fetchall()
-        # children marked present in a photo even though no face matched them
-        with contextlib.suppress(sqlite3.OperationalError):
-            rows += db.execute("SELECT media_id, person FROM photo_labels").fetchall()
-    except sqlite3.OperationalError:  # faces DB without match tables yet
-        return {}
+        ):
+            ev.matched[media_id].add(person)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(photo_labels)")}
+        present = "present" if "present" in cols else "1"
+        for media_id, person, here in db.execute(
+            f"SELECT media_id, person, {present} FROM photo_labels"
+        ):
+            (ev.here if here else ev.absent)[media_id].add(person)
+    except sqlite3.OperationalError:  # faces DB without these tables yet
+        pass
     finally:
         db.close()
-    out: dict[str, set[str]] = defaultdict(set)
-    for media_id, person in rows:
-        out[media_id].add(person)
-    return out
+    return ev
+
+
+def people_in(row, tagged: set[str], ev: FaceEvidence) -> list[str] | None:
+    """Children shown in a file, or None when the file shouldn't be exported at all."""
+    mid = row["media_id"]
+    if row["type"] == "video":
+        return sorted((tagged | ev.here[mid]) - ev.absent[mid])
+    evidence = ev.matched[mid] if mid in ev.scanned else tagged
+    people = sorted((evidence | ev.here[mid]) - ev.absent[mid])
+    return people or None
 
 
 def library_relpath(row, name: str, template: str) -> PurePosixPath:
@@ -66,25 +92,29 @@ def library_relpath(row, name: str, template: str) -> PurePosixPath:
     return path
 
 
-def export(config: Config, store: Store, *, dry_run: bool = False) -> Counter:
+def export(config: Config, store: Store, *, dry_run: bool = False) -> tuple[Counter, list[str]]:
+    """Returns (stats, stale): stale = library paths of copies that no longer show my children
+    (e.g. decided "not in this photo" after export). They are left for the user to remove."""
     if config.library_dir is None:
         raise ValueError("library_dir is not configured")
     if not dry_run and not config.library_dir.is_dir():
         raise FileNotFoundError(f"library_dir {config.library_dir} does not exist (mounted?)")
 
-    matched = face_matches(config)
+    ev = face_evidence(config)
     annotator = Annotator(store, config)
     done = {r["media_id"]: r for r in store.db.execute("SELECT * FROM exports").fetchall()}
-    stats = Counter()
+    stats, stale = Counter(), []
     for row in store.downloaded_media(only_untagged=False):
         if row["type"] not in EXPORT_TYPES:
             continue
         ctx = annotator.context(row)
-        people = sorted(set(ctx["children"]) | matched.get(row["media_id"], set()))
-        if not people:
+        people = people_in(row, set(ctx["children"]), ev)
+        previous = done.get(row["media_id"])
+        if people is None:
+            if previous is not None and (config.library_dir / previous["path"]).exists():
+                stale.append(previous["path"])
             continue
         stats["eligible"] += 1
-        previous = done.get(row["media_id"])
         if previous is not None:
             dest = config.library_dir / previous["path"]
             if json.loads(previous["people"]) == people:
@@ -125,7 +155,9 @@ def export(config: Config, store: Store, *, dry_run: bool = False) -> Counter:
             "INSERT INTO exports VALUES (?, ?, ?, ?, ?)",
             (row["media_id"], rel.as_posix(), json.dumps(people), now, now),
         )
-    return stats
+    if stale:
+        stats["stale"] = len(stale)
+    return stats, stale
 
 
 def _tag(annotator: Annotator, path: Path, row, ctx: dict, people: list[str]) -> None:
