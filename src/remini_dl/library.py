@@ -107,57 +107,73 @@ def export(config: Config, store: Store, *, dry_run: bool = False) -> tuple[Coun
     for row in store.downloaded_media(only_untagged=False):
         if row["type"] not in EXPORT_TYPES:
             continue
-        ctx = annotator.context(row)
-        people = people_in(row, set(ctx["children"]), ev)
-        previous = done.get(row["media_id"])
-        if people is None:
-            if previous is not None and (config.library_dir / previous["path"]).exists():
-                stale.append(previous["path"])
-            continue
-        stats["eligible"] += 1
-        if previous is not None:
-            dest = config.library_dir / previous["path"]
-            if json.loads(previous["people"]) == people:
-                stats["unchanged"] += 1
-                continue
-            if not dest.exists():
-                stats["deleted_by_user"] += 1  # never re-export
-                continue
-            stats["retagged"] += 1
-            if not dry_run:
-                with edit_in_place(dest, config.state_dir) as local:
-                    _tag(annotator, local, row, ctx, people)
-                store.db.execute(
-                    "UPDATE exports SET people=?, updated_at=? WHERE media_id=?",
-                    (json.dumps(people), now_iso(), row["media_id"]),
-                )
-            continue
-
-        src = config.out_dir / row["local_path"]
-        if not src.exists():
-            stats["missing_source"] += 1
-            continue
-        rel = library_relpath(row, src.name, config.library_layout)
-        stats["exported"] += 1
-        stats.update(f"with {p}" for p in people)
-        if dry_run:
-            continue
-        dest = config.library_dir / rel
-        local = new_staging_file(config.state_dir, src.suffix)
         try:
-            shutil.copyfile(src, local)
-            _tag(annotator, local, row, ctx, people)
-            publish(local, dest)
-        finally:
-            local.unlink(missing_ok=True)
-        now = now_iso()
-        store.db.execute(
-            "INSERT INTO exports VALUES (?, ?, ?, ?, ?)",
-            (row["media_id"], rel.as_posix(), json.dumps(people), now, now),
-        )
+            previous = done.get(row["media_id"])
+            _export_one(config, store, annotator, ev, row, previous, stats, stale, dry_run)
+        except (OSError, RuntimeError) as e:
+            # One unreadable or unwritable file (e.g. a folder the container's user can't
+            # enter) shouldn't stop the rest. A permission error is never taken to mean
+            # "the user deleted this copy": exists() raises it rather than returning False.
+            stats["failed"] += 1
+            if stats["failed"] <= 5:
+                log.warning("export %s failed: %s", row["media_id"], e)
+    if stats["failed"] > 5:
+        log.warning("export: %d more failures not shown", stats["failed"] - 5)
     if stale:
         stats["stale"] = len(stale)
     return stats, stale
+
+
+def _export_one(config, store, annotator, ev, row, previous, stats, stale, dry_run) -> None:
+    ctx = annotator.context(row)
+    people = people_in(row, set(ctx["children"]), ev)
+    if people is None:
+        if previous is not None and (config.library_dir / previous["path"]).exists():
+            stale.append(previous["path"])
+        return
+    stats["eligible"] += 1
+    if previous is not None:
+        dest = config.library_dir / previous["path"]
+        if json.loads(previous["people"]) == people:
+            stats["unchanged"] += 1
+            return
+        if not dest.exists():
+            stats["deleted_by_user"] += 1  # never re-export
+            return
+        if not dry_run:
+            with edit_in_place(dest, config.state_dir) as local:
+                _tag(annotator, local, row, ctx, people)
+            store.db.execute(
+                "UPDATE exports SET people=?, updated_at=? WHERE media_id=?",
+                (json.dumps(people), now_iso(), row["media_id"]),
+            )
+        stats["retagged"] += 1
+        return
+
+    src = config.out_dir / row["local_path"]
+    if not src.exists():
+        stats["missing_source"] += 1
+        return
+    rel = library_relpath(row, src.name, config.library_layout)
+    if dry_run:
+        stats["exported"] += 1
+        stats.update(f"with {p}" for p in people)
+        return
+    dest = config.library_dir / rel
+    local = new_staging_file(config.state_dir, src.suffix)
+    try:
+        shutil.copyfile(src, local)
+        _tag(annotator, local, row, ctx, people)
+        publish(local, dest)
+    finally:
+        local.unlink(missing_ok=True)
+    now = now_iso()
+    store.db.execute(
+        "INSERT INTO exports VALUES (?, ?, ?, ?, ?)",
+        (row["media_id"], rel.as_posix(), json.dumps(people), now, now),
+    )
+    stats["exported"] += 1
+    stats.update(f"with {p}" for p in people)
 
 
 def _tag(annotator: Annotator, path: Path, row, ctx: dict, people: list[str]) -> None:

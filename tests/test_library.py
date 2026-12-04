@@ -166,3 +166,51 @@ def test_dry_run_and_missing_library(cfg, store, tagged, monkeypatch):
     cfg.library_dir.rmdir()
     with pytest.raises(FileNotFoundError):
         library.export(cfg, store)
+
+
+def test_one_failing_file_does_not_stop_the_export(cfg, store, tagged, monkeypatch):
+    downloaded(
+        store,
+        cfg,
+        post(1, "2026-10-01 10:00:00", media=["a"], entities=[5000, 100]),
+        post(2, "2026-10-02 10:00:00", media=["b"], entities=[5000, 100]),
+        media=[digital_content("a"), digital_content("b")],
+    )
+    monkeypatch.setattr(library, "face_evidence", lambda c: evidence())
+    real_publish = library.publish
+
+    def publish(local, dest):
+        if dest.name == "a.jpg":
+            raise PermissionError(13, "Permission denied", str(dest))
+        real_publish(local, dest)
+
+    monkeypatch.setattr(library, "publish", publish)
+    stats, _ = library.export(cfg, store)
+    assert (stats["failed"], stats["exported"], stats["with Ann"]) == (1, 1, 1)
+    assert [r[0] for r in store.db.execute("SELECT media_id FROM exports")] == ["b"]
+
+    monkeypatch.setattr(library, "publish", real_publish)  # permissions fixed: retried next run
+    stats, _ = library.export(cfg, store)
+    assert (stats["failed"], stats["exported"], stats["unchanged"]) == (0, 1, 1)
+
+
+def test_unreadable_library_copy_is_not_taken_as_deleted(cfg, store, tagged, monkeypatch):
+    downloaded(
+        store,
+        cfg,
+        post(1, "2026-10-01 10:00:00", media=["a"], entities=[5000, 100]),
+        media=[digital_content("a")],
+    )
+    monkeypatch.setattr(library, "face_evidence", lambda c: evidence())
+    library.export(cfg, store)
+    monkeypatch.setattr(library, "face_evidence", lambda c: evidence(here={"a": ["Bob"]}))
+    real_exists = library.Path.exists
+
+    def exists(self, *a, **kw):
+        if self.name == "a.jpg" and "lib" in self.parts:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, *a, **kw)
+
+    monkeypatch.setattr(library.Path, "exists", exists)
+    stats, _ = library.export(cfg, store)
+    assert stats["failed"] == 1 and stats["deleted_by_user"] == 0

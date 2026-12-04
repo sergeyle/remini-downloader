@@ -243,6 +243,8 @@ def _faces_and_export(cfg: Config, log: logging.Logger) -> int:
                     f"Export: {len(stale)} library copies no longer qualify; "
                     "see `remini-dl export --list-stale`"
                 )
+            if stats["failed"]:
+                code = EXIT_PARTIAL  # details were logged; the next run retries them
         except Exception:
             log.exception("export failed")
             code = EXIT_PARTIAL
@@ -443,6 +445,8 @@ def export_cmd(
             typer.echo(f"  {path}")
     elif stale:
         typer.echo(f"{len(stale)} library copies no longer qualify; list them with --list-stale")
+    if stats["failed"]:
+        raise typer.Exit(EXIT_PARTIAL)
 
 
 faces_app = typer.Typer(no_args_is_help=True, help="Face detection and clustering (extra: faces)")

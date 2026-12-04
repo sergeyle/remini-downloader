@@ -19,3 +19,6 @@ config.yaml
 # Personal: your children, your NAS, your notes
 config.docker.yaml
 PLAN.md
+
+# Real settings and notes: a separate local git repo (see private/README.md)
+private/
