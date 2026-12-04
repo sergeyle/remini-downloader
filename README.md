@@ -110,14 +110,18 @@ cp config.example.yaml config.yaml   # set out_dir
 2. Create a user for the job (Control Panel → User & Group): only in `users`, every application
    denied, a random password. DSM can't create "system internal" users, but this one can't log
    in anywhere either. Give it Read/Write on the raw-archive share (Shared Folder → Permissions),
-   then over SSH on its other folders, pushing the grant down to existing files:
+   then over SSH on its other folders:
 
    ```sh
    for d in /volume1/docker/remini-dl /volume1/photo/Remini; do
        sudo synoacltool -add "$d" user:remini_dl:allow:rwxpdDaARWc--:fd--
-       sudo synoacltool -enforce-inherit "$d"
    done
    ```
+
+   Contents normally inherit the grant (check with `sudo synoacltool -get <subfolder>`). If an
+   existing subfolder doesn't, reset what's *below* the folder to inherit:
+   `sudo find <folder> -mindepth 1 -exec synoacltool -enforce-inherit {} \;`. Don't run
+   `-enforce-inherit` on the folder itself: it drops the grant you just added.
 
    Folders created over SMB often grant access only via "administrators", and Docker doesn't pass
    a user's other groups to the container, so running as your own user may hit "Permission denied".
