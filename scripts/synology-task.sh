@@ -6,4 +6,5 @@
 # on exit codes 1 (some downloads failed), 2 (login expired: re-run `login`), 3 (fatal).
 set -u
 cd /volume1/docker/remini-dl || exit 3
-/usr/local/bin/docker compose run --rm remini-dl run
+# -T: Task Scheduler runs without a terminal; don't let compose try to allocate one.
+/usr/local/bin/docker compose run --rm -T remini-dl run
