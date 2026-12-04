@@ -9,6 +9,10 @@ services:
     image: remini-dl:latest
     restart: "no"
     user: "${PUID:-1026}:${PGID:-100}"
+    # Docker doesn't give the container your other groups. On Synology, folders created over
+    # SMB often grant access only via "administrators" (101): set REMINI_EXTRA_GID=101 in .env.
+    group_add:
+      - "${REMINI_EXTRA_GID:-100}"
     environment:
       TZ: America/Los_Angeles
       REMINI_LIBRARY_DIR: /data/library
