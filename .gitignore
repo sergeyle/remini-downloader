@@ -15,3 +15,7 @@ probe-out/
 probe-out.log
 config.yaml
 .env
+
+# Personal: your children, your NAS, your notes
+config.docker.yaml
+PLAN.md

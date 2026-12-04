@@ -7,7 +7,7 @@ tracks what was downloaded, so files can be cleaned up later without ever being 
 One-shot by design: each run logs in, walks the feeds incrementally, downloads what's new and
 exits. Schedule it (Synology Task Scheduler, cron); nothing runs in between.
 
-See `PLAN.md` for the design and `remini-api-findings.md` for the observed API behaviour.
+See `remini-api-findings.md` for the observed API behaviour.
 
 ## Commands
 
@@ -106,7 +106,7 @@ cp config.example.yaml config.yaml   # set out_dir
 
 1. Copy the repo to the NAS, e.g. `/volume1/docker/remini-dl/` (including `scripts/`).
 2. `cp .env.example .env` and adjust `PUID`/`PGID` (`id` over SSH) and the paths. Create the
-   state directory. Copy `config.docker.yaml` to the path in `REMINI_CONFIG_FILE` and adjust.
+   state directory. Copy `config.docker.example.yaml` to `config.docker.yaml` (or the path in `REMINI_CONFIG_FILE`) and adjust.
 3. Build (over SSH, in that directory): `sudo docker compose build`.
    Or build elsewhere for the NAS's CPU (`docker buildx build --platform linux/amd64 -t remini-dl .`)
    and `docker save remini-dl | ssh nas sudo docker load`.

@@ -21,7 +21,7 @@ download_delay: 1.5             # seconds between downloads (+ jitter)
 download_concurrency: 1
 max_downloads_per_run: null     # cap per run; null = no cap
 include_datafiles: true         # PDFs / .docx attachments
-child_names: {}                 # e.g. {100002: Sam, 100003: Max}; face labels use these
+child_names: {}                 # e.g. {100001: Alex, 100002: Sam}; face labels use these
 library_dir: null               # curated copies showing my children, e.g. /data/library
 library_layout: "{yyyy}/{date}/{name}"
 face_floor: 0.30                # faces extra: min similarity to a child's labeled faces

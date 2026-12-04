@@ -1,0 +1,11 @@
+# Config used inside the container: copy to config.docker.yaml (or the path in REMINI_CONFIG_FILE).
+# Paths are fixed by the image (/data/out, /data/state); set everything else here.
+# See config.example.yaml for all keys.
+since: 2026-08-01
+timezone: America/Los_Angeles
+child_names:                    # one name per child (IDs from `remini-dl discover`); face labels use the same names
+  100001: Alex
+  100002: Sam
+face_floor: 0.30
+face_margin: -0.02
+face_margin_outside: 0.10

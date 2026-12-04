@@ -80,7 +80,8 @@ def row(**kw):
 def test_layout_default():
     path = media_relpath(row(), "Sunflower 2026/2027", LA, LAYOUT)
     assert (
-        str(path) == "sunflower-2026-2027/2026/2026-10-14_7000001/2026-10-14_130000001_00_C1Z7x9.jpg"
+        str(path)
+        == "sunflower-2026-2027/2026/2026-10-14_7000001/2026-10-14_130000001_00_C1Z7x9.jpg"
     )
 
 
@@ -155,7 +156,8 @@ def test_run_downloads_records_success_and_failures(store, cfg):
     rows = {r["media_id"]: r for r in store.db.execute("SELECT * FROM media")}
     assert rows["ok1"]["status"] == "downloaded"
     assert (
-        rows["ok1"]["local_path"] == "sunflower-2026-2027/2026/2026-10-01_77/2026-10-01_1_00_ok1.jpg"
+        rows["ok1"]["local_path"]
+        == "sunflower-2026-2027/2026/2026-10-01_77/2026-10-01_1_00_ok1.jpg"
     )
     assert (cfg.out_dir / rows["ok1"]["local_path"]).read_bytes() == b"one"
     assert rows["ok1"]["sha256"] == hashlib.sha256(b"one").hexdigest()

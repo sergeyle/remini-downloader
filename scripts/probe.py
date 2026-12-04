@@ -3,8 +3,8 @@
 Uses the saved token (`remini-dl login`). Paced politely: one API call every ~2 s, one download at a
 time. Writes raw responses, sample media and a report to probe-out/ (gitignored: personal data).
 
-    python scripts/probe.py                 # everything
-    python scripts/probe.py frames paging   # selected steps
+    python scripts/probe.py --frame ID      # everything
+    python scripts/probe.py frames paging --frame ID   # selected steps (IDs: remini-dl discover)
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from remini_dl.auth import load_credentials
 from remini_dl.client import USER_AGENT, Client, as_dict
 
 OUT = Path("probe-out")
-CLASS_FRAME_ID = 200001  # Sunflower 2026/2027: known-busy class feed
+CLASS_FRAME_ID: int | None = None  # --frame: a busy classroom feed, for the paging step
 STEPS = ("profile", "frames", "paging", "multi", "cdn", "videos")
 MAX_PAGES = 8
 MAX_VIDEOS = 10
@@ -261,7 +261,12 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("steps", nargs="*", choices=STEPS, help="default: all")
+    parser.add_argument("--frame", type=int, help="busy classroom frame ID (needed for paging)")
     args = parser.parse_args()
+    global CLASS_FRAME_ID
+    CLASS_FRAME_ID = args.frame
+    if "paging" in (args.steps or STEPS) and CLASS_FRAME_ID is None:
+        parser.error("the paging step needs --frame ID (see `remini-dl discover`)")
 
     OUT.mkdir(exist_ok=True)
     report_path = OUT / "report.json"
