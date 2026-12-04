@@ -105,19 +105,36 @@ cp config.example.yaml config.yaml   # set out_dir
 ## Synology (Container Manager)
 
 1. Copy the repo to the NAS, e.g. `/volume1/docker/remini-dl/` (including `scripts/`).
-2. `cp .env.example .env` and adjust `PUID`/`PGID` (`id` over SSH) and the paths. Create the
-   state directory. Copy `config.docker.example.yaml` to `config.docker.yaml` (or the path in `REMINI_CONFIG_FILE`) and adjust.
-3. Build (over SSH, in that directory): `sudo docker compose build`.
+   From a Mac with the NAS's docker share mounted: `scripts/deploy-nas.sh /Volumes/docker/remini-dl`
+   (also copies your settings from the git-ignored `private/` folder, if you keep them there).
+2. Create a user for the job (Control Panel → User & Group): only in `users`, every application
+   denied, a random password. DSM can't create "system internal" users, but this one can't log
+   in anywhere either. Give it Read/Write on the raw-archive share (Shared Folder → Permissions),
+   then over SSH on its other folders, pushing the grant down to existing files:
+
+   ```sh
+   for d in /volume1/docker/remini-dl /volume1/photo/Remini; do
+       sudo synoacltool -add "$d" user:remini_dl:allow:rwxpdDaARWc--:fd--
+       sudo synoacltool -enforce-inherit "$d"
+   done
+   ```
+
+   Folders created over SMB often grant access only via "administrators", and Docker doesn't pass
+   a user's other groups to the container, so running as your own user may hit "Permission denied".
+3. `cp .env.example .env` and set `PUID`/`PGID` to that user (`id remini_dl`) and the paths. Create
+   the state directory. Copy `config.docker.example.yaml` to `config.docker.yaml` (or the path in
+   `REMINI_CONFIG_FILE`) and adjust.
+4. Build (over SSH, in that directory): `sudo docker compose build`.
    Or build elsewhere for the NAS's CPU (`docker buildx build --platform linux/amd64 -t remini-dl .`)
    and `docker save remini-dl | ssh nas sudo docker load`.
    The default `faces` target includes InsightFace; set `REMINI_TARGET=base` for the downloader
    only. The face model (~280 MB) is downloaded into the state directory on first use.
-4. Log in once, interactively:
+5. Log in once, interactively:
    `sudo docker compose run --rm -it remini-dl login`.
    Or, to continue from a Mac run, copy `state/auth.json`, `state/remini.sqlite`,
    `state/faces.sqlite` and `state/faces/` (and optionally `state/models/`) into the NAS state
    directory. Paths are relative to the shares, so they carry over.
-5. Task Scheduler → Create → Scheduled Task → User-defined script, user `root`, every few
+6. Task Scheduler → Create → Scheduled Task → User-defined script, user `root`, every few
    hours: `sh /volume1/docker/remini-dl/scripts/synology-task.sh`. Enable email notification
    "only when the script terminates abnormally".
-6. Optional: set `REMINI_PING_URL` (healthchecks.io) to be alerted when runs fail or stop.
+7. Optional: set `REMINI_PING_URL` (healthchecks.io) to be alerted when runs fail or stop.
